@@ -34,12 +34,21 @@
 
   const DEFAULT_FAVORITES = ["builtin:matsuri", "builtin:suisei", "builtin:shion", "builtin:fubuki"];
   const PREFERENCES_KEY = "tweetToaster.preferences.v1";
+  const TRANSLATIONS_KEY = "tweetToaster.translations.v1";
   const DATABASE_NAME = "tweetToasterAssets";
   const DRAFT_ID = "advanced-template-draft";
+  // The export request carries the logo as a base64 data URL of at most 32 MB.
+  const MAX_LOGO_BYTES = 23 * 1024 * 1024;
+  const MAX_SAVED_TRANSLATIONS = 300;
+  const SAVED_TRANSLATION_AGE = 30 * 24 * 60 * 60 * 1000;
   let draftTimer;
   let databasePromise;
   let persistentStorageAvailable = true;
+  let assetRequest = 0;
+  let translationTimer;
+  let lastExport = null;
   const mobileLayout = window.matchMedia("(max-width: 1099px)");
+  const touchDevice = window.matchMedia("(pointer: coarse)");
   const viewScroll = { edit: 0, preview: 0 };
   let emptyPreview;
   let previewFrame;
@@ -100,7 +109,7 @@
     try {
       const value = JSON.parse(localStorage.getItem(PREFERENCES_KEY) || "{}");
       return {
-        favorites: Array.isArray(value.favorites) ? value.favorites : [...DEFAULT_FAVORITES],
+        favorites: Array.isArray(value.favorites) ? value.favorites.filter((choice) => typeof choice === "string") : [...DEFAULT_FAVORITES],
         activeAsset: typeof value.activeAsset === "string" ? value.activeAsset : "builtin:matsuri",
         fontSize: Number(value.fontSize) || 26,
         showCounts: value.showCounts !== false
@@ -126,10 +135,13 @@
   function openDatabase() {
     if (!databasePromise) {
       databasePromise = new Promise((resolve, reject) => {
+        // Some WebKit builds leave open() pending forever after a cold start.
+        // Without a deadline the whole asset library would never initialize.
+        const timer = setTimeout(() => reject(new DOMException("Local asset storage did not open", "TimeoutError")), 4000);
         const request = indexedDB.open(DATABASE_NAME, 1);
         request.onupgradeneeded = () => request.result.createObjectStore("assets", { keyPath: "id" });
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
+        request.onsuccess = () => { clearTimeout(timer); resolve(request.result); };
+        request.onerror = () => { clearTimeout(timer); reject(request.error); };
       });
     }
     return databasePromise;
@@ -216,6 +228,83 @@
     return url ? `/api/media?url=${encodeURIComponent(url)}` : "";
   }
 
+  // crypto.randomUUID needs a secure context; a self-hosted http:// LAN address is not one.
+  function randomId() {
+    if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+    return [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  // A response we will not read still holds its connection until its body is
+  // released; an unread 404 must not sit there waiting for garbage collection.
+  function failedResponse(response, error) {
+    response.body?.cancel().catch(() => {});
+    return error;
+  }
+
+  // One place that turns every way a request can fail into a message a person
+  // can act on: "Load failed" and "Unexpected token '<'" are not such messages.
+  async function requestJson(url, options) {
+    let response;
+    try {
+      response = await fetch(url, options);
+    } catch (error) {
+      if (error?.name === "AbortError") throw error;
+      throw localError("error.network", {}, "NETWORK_ERROR");
+    }
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch {
+      // A proxy in front of the service answered with its own error page.
+    }
+    if (!response.ok) {
+      if (payload?.error) throw apiError(payload.error);
+      throw response.status === 429
+        ? localError("error.RATE_LIMITED", {}, "RATE_LIMITED")
+        : localError("error.badResponse", { status: response.status }, "BAD_RESPONSE");
+    }
+    if (payload === null || typeof payload !== "object") throw localError("error.badResponse", { status: response.status }, "BAD_RESPONSE");
+    return payload;
+  }
+
+  // Translations are the user's work. They are kept per post in this browser,
+  // so a reload, an evicted mobile tab or an expired query never loses them.
+  function readSavedTranslations() {
+    try {
+      const cutoff = Date.now() - SAVED_TRANSLATION_AGE;
+      const entries = JSON.parse(localStorage.getItem(TRANSLATIONS_KEY) || "[]");
+      return new Map(entries.filter((entry) => Array.isArray(entry) && typeof entry[0] === "string" &&
+        typeof entry[1] === "string" && entry[2] > cutoff).map(([id, text, at]) => [id, { text, at }]));
+    } catch {
+      return new Map();
+    }
+  }
+
+  const savedTranslations = readSavedTranslations();
+
+  function writeSavedTranslations() {
+    clearTimeout(translationTimer);
+    translationTimer = null;
+    const newest = [...savedTranslations].sort((a, b) => b[1].at - a[1].at);
+    // Drop the oldest half and retry when the browser's quota is exhausted.
+    for (let keep = Math.min(newest.length, MAX_SAVED_TRANSLATIONS); ; keep = Math.floor(keep / 2)) {
+      try {
+        localStorage.setItem(TRANSLATIONS_KEY, JSON.stringify(newest.slice(0, keep).map(([id, entry]) => [id, entry.text, entry.at])));
+        return;
+      } catch {
+        if (keep === 0) return; // Storage is unavailable; this session still works.
+      }
+    }
+  }
+
+  function rememberTranslation(id, text) {
+    if (state.botMode) return;
+    if (text.trim()) savedTranslations.set(id, { text, at: Date.now() });
+    else if (!savedTranslations.delete(id)) return;
+    clearTimeout(translationTimer);
+    translationTimer = setTimeout(writeSavedTranslations, 400);
+  }
+
   function writeStatus(element, value) {
     const { message: text, type } = value;
     element.hidden = !text;
@@ -284,22 +373,34 @@
   }
 
   async function fetchTemplateFile(item) {
-    const response = await fetch(`/templates/${encodeURIComponent(item.file)}`);
-    if (!response.ok) throw localError("template.readFailed", { status: response.status });
+    let response;
+    try {
+      response = await fetch(`/templates/${encodeURIComponent(item.file)}`);
+    } catch {
+      throw localError("error.network", {}, "NETWORK_ERROR");
+    }
+    if (!response.ok) throw failedResponse(response, localError("template.readFailed", { status: response.status }));
     return response.text();
   }
 
   async function applyAssetChoice(choice, { persist = true } = {}) {
     const catalogItem = catalogItemFromChoice(choice);
     const userAsset = userAssetFromChoice(choice);
+    // Templates and logos load asynchronously. If the user has picked something
+    // else in the meantime, the older choice must not overwrite the newer one.
+    const request = ++assetRequest;
     if (catalogItem) {
-      state.template = await fetchTemplateFile(catalogItem);
+      const template = await fetchTemplateFile(catalogItem);
+      if (request !== assetRequest) return;
+      state.template = template;
       state.logo = "none";
       state.customLogo = "";
     } else if (userAsset?.kind === "logo") {
+      const customLogo = await blobToDataUrl(userAsset.blob);
+      if (request !== assetRequest) return;
       state.template = "";
       state.logo = "custom";
-      state.customLogo = await blobToDataUrl(userAsset.blob);
+      state.customLogo = customLogo;
     } else if (userAsset?.kind === "template") {
       state.template = userAsset.html;
       state.logo = "none";
@@ -481,7 +582,7 @@
     const current = userAssetFromChoice(state.activeAsset);
     const name = $("#template-name").value.trim() || current?.name || t("template.defaultName", { count: state.userAssets.filter((item) => item.kind === "template").length + 1 });
     const asset = {
-      id: current?.kind === "template" ? current.id : `template-${crypto.randomUUID()}`,
+      id: current?.kind === "template" ? current.id : `template-${randomId()}`,
       kind: "template",
       name,
       html,
@@ -498,9 +599,13 @@
     if (!/^image\/(?:png|jpeg|webp)$/i.test(file.type)) {
       throw localError("assets.invalidLogo");
     }
+    // Say so now, not after the user has written a translation and pressed download.
+    if (file.size > MAX_LOGO_BYTES) {
+      throw localError("assets.logoTooLarge", { limit: Math.floor(MAX_LOGO_BYTES / 1024 / 1024) });
+    }
     const name = file.name.replace(/\.[^.]+$/, "") || t("assets.defaultLogo");
     const asset = {
-      id: `logo-${crypto.randomUUID()}`,
+      id: `logo-${randomId()}`,
       kind: "logo",
       name,
       blob: file,
@@ -522,10 +627,15 @@
   }
 
   async function initializeAssetLibrary() {
-    const response = await fetch("/templates/catalog.json");
-    if (!response.ok) throw localError("assets.catalogUnavailable");
-    const catalog = await response.json();
-    state.catalog = catalog.templates || [];
+    let catalog;
+    try {
+      const response = await fetch("/templates/catalog.json");
+      if (!response.ok) throw failedResponse(response, new Error(String(response.status)));
+      catalog = await response.json();
+    } catch {
+      throw localError("assets.catalogUnavailable");
+    }
+    state.catalog = Array.isArray(catalog?.templates) ? catalog.templates : [];
     let stored = [];
     try {
       stored = await getStoredAssets();
@@ -607,6 +717,13 @@
     return wrapper;
   }
 
+  // A Japanese post must not be drawn with Simplified Chinese glyph variants
+  // just because the page (or the export server) is Chinese, and vice versa.
+  function applyLanguage(node, lang) {
+    if (typeof lang === "string" && /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(lang) &&
+        !["und", "zxx", "qme", "qam", "qct", "qht", "qst", "art"].includes(lang.toLowerCase())) node.lang = lang;
+  }
+
   function formatCount(value) {
     const number = Number(value || 0);
     return new Intl.NumberFormat(i18n.getLocale(), { notation: number >= 10000 ? "compact" : "standard", maximumFractionDigits: 1 }).format(number);
@@ -642,6 +759,7 @@
     card.append(authorNode(quote.author, true));
     const text = document.createElement("div");
     text.className = "quote-text";
+    applyLanguage(text, quote.lang);
     appendLinkedText(text, quote.text || "");
     card.append(text);
     const media = mediaNode((quote.media || []).slice(0, 1));
@@ -665,6 +783,7 @@
     }
     const text = document.createElement("div");
     text.className = "tweet-text";
+    applyLanguage(text, tweet.lang);
     appendLinkedText(text, tweet.text || "");
     card.append(text);
     const media = mediaNode(tweet.media);
@@ -738,8 +857,13 @@
     block.className = "translation-block";
     if (state.template.trim()) {
       const variants = templateVariants(state.template);
-      const variantIndex = state.botMode && index !== state.focalIndex && variants[1] ? 1 : 0;
-      block.append(safeTemplateHtml(variants[variantIndex], text, state.fontSize));
+      // Legacy Bots use the template's second style for non-target posts. In
+      // the stock templates that style is an absolutely positioned overlay
+      // made for the old screenshot of twitter.com; on this card it would be
+      // clipped to a sliver, so fall back to the first, in-flow style.
+      const reply = state.botMode && index !== state.focalIndex ? variants[1] : null;
+      const variant = reply && !/position\s*:\s*(?:absolute|fixed)/i.test(reply) ? reply : variants[0];
+      block.append(safeTemplateHtml(variant, text, state.fontSize));
       return block;
     }
     const logo = logoSource();
@@ -758,8 +882,23 @@
     return block;
   }
 
+  // Typing rebuilds only the block being typed into. Recreating every post
+  // (and re-requesting its images) on each keystroke makes long threads lag
+  // and their pictures flicker.
+  function updateTranslationPreview(index) {
+    const tweet = state.data?.tweets[index];
+    const card = tweet && [...$("#capture").querySelectorAll(".tweet-stack > .tweet-card")]
+      .find((node) => node.dataset.tweetId === tweet.id);
+    if (!card) return renderPreview();
+    if (card.nextElementSibling?.classList.contains("translation-block")) card.nextElementSibling.remove();
+    const translation = state.translations[index]?.trim();
+    if (translation) card.after(translationNode(translation, index));
+    fitPreview();
+  }
+
   function renderPreview() {
     if (!state.data) return;
+    clearExportResult();
     const capture = $("#capture");
     capture.replaceChildren();
     const stack = document.createElement("div");
@@ -821,7 +960,9 @@
       });
       textarea.addEventListener("input", () => {
         state.translations[index] = textarea.value;
-        renderPreview();
+        rememberTranslation(tweet.id, textarea.value);
+        clearExportResult();
+        updateTranslationPreview(index);
       });
       item.append(header, textarea);
       list.append(item);
@@ -855,6 +996,7 @@
     $("#query-button").textContent = t(queryController ? "query.loading" : "query.button");
     $("#download-button").textContent = t(exporting ? "export.generating" : "export.download");
     $("#show-preview-button").textContent = t(document.body.dataset.view === "preview" ? "nav.back" : "nav.preview");
+    localizeExportResult();
     localizeEditor();
     refreshAssetSelect();
     if ($("#asset-library").open) renderAssetLibrary();
@@ -882,19 +1024,42 @@
     renderPreview();
   }
 
-  function loadData(data) {
+  // `keep` carries the editor's current work over to refreshed data for the
+  // same query. Otherwise translations saved earlier for these posts return.
+  function loadData(data, { keep } = {}) {
     state.data = data;
     state.botMode = false;
     state.focalIndex = data.focalIndex;
-    state.translations = data.tweets.map(() => "");
-    state.included = recommendedSelection(data);
+    const recommended = recommendedSelection(data);
+    state.translations = data.tweets.map((tweet) => keep
+      ? keep.translations.get(tweet.id) || ""
+      : savedTranslations.get(tweet.id)?.text || "");
+    // A post the user already translated is one they meant to include.
+    state.included = data.tweets.map((tweet, index) => keep
+      ? keep.included.has(tweet.id)
+      : recommended[index] || Boolean(state.translations[index]));
     buildEditor();
     renderPreview();
     localizeEditor();
     $("#translation-panel").hidden = false;
     $("#style-panel").hidden = false;
+    if (keep) return 0;
     viewScroll.preview = 0;
     setView("edit");
+    return state.translations.filter(Boolean).length;
+  }
+
+  // The address bar names the loaded query, so reloading the page (or iOS
+  // restoring an evicted tab) returns to the same posts and translations.
+  function rememberQuery(value) {
+    try {
+      const url = new URL(location.href);
+      if (value) url.searchParams.set("tweet", value);
+      else url.searchParams.delete("tweet");
+      history.replaceState(history.state, "", url);
+    } catch {
+      // A sandboxed or file:// page cannot rewrite its address; nothing is lost.
+    }
   }
 
   async function queryTweet(url) {
@@ -911,17 +1076,16 @@
     $("#tweet-url").blur();
     setStatus(message("query.reading"));
     try {
-      const response = await fetch("/api/tweet", {
+      const payload = await requestJson("/api/tweet", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ url }),
         signal: controller.signal
       });
-      const payload = await response.json();
-      if (!response.ok) throw apiError(payload?.error);
       if (controller.signal.aborted) return;
-      loadData(payload);
-      setStatus("");
+      const restored = loadData(payload);
+      rememberQuery(payload.query?.canonicalUrl || payload.canonicalUrl);
+      setStatus(restored ? message("translations.restored", { count: restored }) : "");
     } catch (error) {
       if (controller.signal.aborted) return;
       setStatus(errorMessage(error, "error.queryUnavailable"), "error");
@@ -954,59 +1118,174 @@
   }
 
   async function waitForTask(taskId) {
-    for (let attempt = 0; attempt < 240; attempt += 1) {
-      const response = await fetch(`/api/get_task=${encodeURIComponent(taskId)}`, { cache: "no-store" });
-      const task = await response.json();
-      if (!response.ok) throw apiError(task?.error);
+    const deadline = Date.now() + 70000;
+    let failures = 0;
+    while (Date.now() < deadline) {
+      const asked = Date.now();
+      let task;
+      try {
+        // The server holds this request until the job ends (a long poll).
+        task = await requestJson(`/api/get_task=${encodeURIComponent(taskId)}?wait=20`, { cache: "no-store" });
+        failures = 0;
+      } catch (error) {
+        // A phone that changes network or briefly sleeps must not throw away
+        // a render that is still running on the server.
+        if (error.code !== "NETWORK_ERROR" || ++failures > 5) throw error;
+        await delay(1000);
+        continue;
+      }
       if (task.state === "SUCCESS") return task.result;
       if (task.state === "FAILURE") throw apiError({ message: task.error, code: task.code });
-      await delay(250);
+      // A server without long polling answers at once; do not spin.
+      if (Date.now() - asked < 250) await delay(250);
     }
     throw localError("export.timeout");
   }
 
-  async function downloadPng() {
-    if (exporting || queryController || !state.data) return;
-    const exportData = state.data;
-    const button = $("#download-button");
+  function clearExportResult() {
+    if (!lastExport) return;
+    lastExport = null;
+    $("#export-result").hidden = true;
+  }
+
+  // The download itself is still automatic. This row is the way out when the
+  // browser cannot download a generated file (in-app browsers such as WeChat),
+  // and the way into the photo library on phones (the system share sheet).
+  function showExportResult(blob, name, filename) {
+    let file = null;
+    let shareable = false;
+    try {
+      file = new File([blob], name, { type: "image/png" });
+      shareable = Boolean(navigator.canShare?.({ files: [file] }));
+    } catch {
+      // No File constructor or no Web Share: the link below still works.
+    }
+    lastExport = { file };
+    $("#open-image").href = `/cache/${encodeURIComponent(filename)}.png`;
+    $("#share-image").hidden = !shareable;
+    localizeExportResult();
+    $("#export-result").hidden = false;
+  }
+
+  // On a phone the share sheet is how a picture reaches the photo library.
+  function localizeExportResult() {
+    $("#share-image").textContent = t(touchDevice.matches ? "export.shareMobile" : "export.share");
+  }
+
+  async function shareExport() {
+    if (!lastExport?.file) return;
+    try {
+      await navigator.share({ files: [lastExport.file] });
+    } catch (error) {
+      if (error?.name !== "AbortError") setExportStatus(message("export.shareFailed"), "error");
+    }
+  }
+
+  async function requestRender() {
     const selection = state.data.tweets.flatMap((tweet, index) => state.included[index]
       ? [{ id: tweet.id, translation: state.translations[index] || "" }]
       : []);
-    if (!selection.length) {
+    const payload = await requestJson("/api/render", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        tweet: state.data.query?.canonicalUrl || state.data.canonicalUrl,
+        snapshotId: state.data.snapshotId,
+        selection,
+        template: state.template,
+        noLikes: !state.showCounts,
+        logo: state.logo,
+        customLogo: state.logo === "custom" ? state.customLogo : "",
+        fontSize: state.fontSize,
+        timeZone: state.timeZone,
+        language: i18n.getLanguage()
+      })
+    });
+    return waitForTask(payload.task_id);
+  }
+
+  // What the reader sees of a post. Counts move constantly and do not matter.
+  function contentFingerprint(tweet) {
+    const parts = (post) => post ? [post.text, post.author?.name, post.author?.screenName, (post.media || []).map((item) => item.url)] : null;
+    return JSON.stringify([parts(tweet), parts(tweet.quote)]);
+  }
+
+  // The server keeps each query for a limited time and forgets it on restart.
+  // Read the same posts again and carry the editor's work over, instead of
+  // asking the user to copy every translation out and paste it back in.
+  async function refreshExpiredQuery() {
+    const previous = state.data;
+    const selected = previous.tweets.filter((tweet, index) => state.included[index]);
+    const payload = await requestJson("/api/tweet", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: previous.query?.canonicalUrl || previous.canonicalUrl })
+    });
+    const next = new Map((payload.tweets || []).map((tweet) => [tweet.id, tweet]));
+    loadData(payload, {
+      keep: {
+        translations: new Map(previous.tweets.map((tweet, index) => [tweet.id, state.translations[index] || ""])),
+        included: new Set(selected.map((tweet) => tweet.id))
+      }
+    });
+    const missing = selected.filter((tweet) => !next.has(tweet.id)).length;
+    if (missing) return { outcome: "missing", count: missing };
+    const changed = selected.some((tweet) => contentFingerprint(next.get(tweet.id)) !== contentFingerprint(tweet));
+    return { outcome: changed ? "changed" : "unchanged" };
+  }
+
+  async function downloadPng() {
+    if (exporting || queryController || !state.data) return;
+    const button = $("#download-button");
+    if (!state.included.some(Boolean)) {
       setStatus(message("export.selectFirst"), "error");
       return;
     }
     button.disabled = true;
     exporting = true;
+    clearExportResult();
     updateWorkflow();
     button.textContent = t("export.generating");
     try {
       setExportStatus(message("export.progress"));
-      const created = await fetch("/api/render", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          tweet: state.data.query?.canonicalUrl || state.data.canonicalUrl,
-          snapshotId: state.data.snapshotId,
-          selection,
-          template: state.template,
-          noLikes: !state.showCounts,
-          logo: state.logo,
-          customLogo: state.logo === "custom" ? state.customLogo : "",
-          fontSize: state.fontSize,
-          timeZone: state.timeZone,
-          language: i18n.getLanguage()
-        })
-      });
-      const payload = await created.json();
-      if (!created.ok) throw apiError(payload?.error);
-      const filename = await waitForTask(payload.task_id);
-      const imageResponse = await fetch(`/cache/${encodeURIComponent(filename)}.png`, { cache: "no-store" });
-      if (!imageResponse.ok) throw localError("export.downloadFailed");
+      let filename;
+      try {
+        filename = await requestRender();
+      } catch (error) {
+        if (error.code !== "SNAPSHOT_EXPIRED") throw error;
+        setExportStatus(message("export.refreshing"));
+        let refreshed;
+        try {
+          refreshed = await refreshExpiredQuery();
+        } catch (refreshError) {
+          // Nothing was replaced: the editor still holds every translation.
+          setExportStatus(errorMessage(refreshError, "error.queryUnavailable", "export.refreshFailed"), "error");
+          return;
+        }
+        // The image must show exactly what the preview shows. If the posts
+        // themselves changed, the user confirms the new preview first.
+        if (refreshed.outcome !== "unchanged") {
+          setExportStatus(message(refreshed.outcome === "missing" ? "export.refreshedMissing" : "export.refreshedChanged",
+            { count: refreshed.count }), "error");
+          return;
+        }
+        setExportStatus(message("export.progress"));
+        filename = await requestRender();
+      }
+      const exportData = state.data;
+      let imageResponse;
+      try {
+        imageResponse = await fetch(`/cache/${encodeURIComponent(filename)}.png`, { cache: "no-store" });
+      } catch {
+        throw localError("error.network", {}, "NETWORK_ERROR");
+      }
+      if (!imageResponse.ok) throw failedResponse(imageResponse, localError("export.downloadFailed"));
       const blob = await imageResponse.blob();
       const source = exportData.query?.screenName || exportData.id;
-      window.saveAs(blob, `TweetToaster-${source}-${exportData.id}.png`);
+      const name = `TweetToaster-${source}-${exportData.id}.png`;
+      window.saveAs(blob, name);
       setExportStatus("");
+      showExportResult(blob, name, filename);
     } catch (error) {
       setExportStatus(errorMessage(error, "export.renderFailed", "export.failure"), "error");
     } finally {
@@ -1079,6 +1358,8 @@
     state.data = null;
     state.translations = [];
     state.included = [];
+    clearExportResult();
+    rememberQuery(null);
     $("#capture").replaceChildren(emptyPreview.cloneNode(true));
     i18n.apply($("#capture"));
     $("#translation-list").replaceChildren();
@@ -1096,19 +1377,36 @@
 
   async function loadTemplateParam(value) {
     try {
-      const response = await fetch(value);
-      if (!response.ok) throw localError("template.readFailed", { status: response.status });
+      // Only this site's own template files. The address comes from a link
+      // somebody else may have written, so it must not choose where we fetch.
+      const url = new URL(value, location.href);
+      if (url.origin !== location.origin || !/\.txt$/i.test(url.pathname)) throw localError("template.loadFailed");
+      // A link to a bundled template selects it like the library would, and
+      // never replaces the user's own HTML draft.
+      const bundled = /^\/templates?\/[^/]+$/i.test(url.pathname) &&
+        state.catalog.find((item) => item.file === decodeURIComponent(url.pathname.split("/").pop()));
+      if (bundled) {
+        await applyAssetChoice(catalogChoice(bundled.id), { persist: false });
+        return true;
+      }
+      let response;
+      try {
+        response = await fetch(url);
+      } catch {
+        throw localError("error.network", {}, "NETWORK_ERROR");
+      }
+      if (!response.ok) throw failedResponse(response, localError("template.readFailed", { status: response.status }));
       const template = await response.text();
       if (new Blob([template]).size > 64 * 1024) throw localError("template.tooLarge");
+      assetRequest += 1;
       state.template = template;
-      state.draftTemplate = template;
       state.activeAsset = "draft";
       state.logo = "none";
+      state.customLogo = "";
+      // Shown for this visit. It becomes the saved draft only if the user edits it.
       $("#template-input").value = template;
-      preferences.activeAsset = "draft";
-      writePreferences();
-      persistDraftTemplate(template);
       refreshAssetSelect();
+      renderPreview();
       return true;
     } catch (error) {
       setStatus(errorMessage(error, "template.loadFailed"), "error");
@@ -1200,7 +1498,13 @@
     $("#recommended-selection").addEventListener("click", () => setSelection("recommended"));
     $("#select-none").addEventListener("click", () => setSelection("none"));
     $("#download-button").addEventListener("click", downloadPng);
+    $("#share-image").addEventListener("click", shareExport);
     $("#reset-button").addEventListener("click", reset);
+    // Mobile browsers freeze or discard background tabs without warning;
+    // these are the last moments at which pending work can still be saved.
+    const flushTranslations = () => { if (translationTimer) writeSavedTranslations(); };
+    window.addEventListener("pagehide", flushTranslations);
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushTranslations(); });
     $("#edit-view-button").addEventListener("click", () => setView("edit"));
     $("#preview-view-button").addEventListener("click", () => setView("preview"));
     $("#show-preview-button").addEventListener("click", () => setView(document.body.dataset.view === "preview" ? "edit" : "preview"));

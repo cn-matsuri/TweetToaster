@@ -1,102 +1,56 @@
-import { createReadStream } from "node:fs";
+import { readFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseTweetInput, TweetProviderError } from "./provider.mjs";
-import { fetchImage, fetchTemplate } from "./remote.mjs";
+import { assertNotCrossSite, httpError, SECURITY_HEADERS, sendError, sendJson } from "./http.mjs";
+import { ByteBudget } from "./limits.mjs";
+import { tweetQueryKey, TweetProviderError } from "./provider.mjs";
+import { fetchTemplate, MediaProxy, RemoteError } from "./remote.mjs";
 import { MemorySnapshotStore } from "./snapshots.mjs";
+import { serveStatic } from "./static.mjs";
 
-const MIME = new Map([
-  [".html", "text/html; charset=utf-8"],
-  [".js", "text/javascript; charset=utf-8"],
-  [".css", "text/css; charset=utf-8"],
-  [".json", "application/json; charset=utf-8"],
-  [".txt", "text/plain; charset=utf-8"],
-  [".png", "image/png"],
-  [".jpg", "image/jpeg"],
-  [".jpeg", "image/jpeg"],
-  [".gif", "image/gif"],
-  [".webp", "image/webp"],
-  [".svg", "image/svg+xml"],
-  [".ico", "image/x-icon"]
-]);
+const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
-const SECURITY_HEADERS = {
-  "content-security-policy": "default-src 'self'; img-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'",
-  "referrer-policy": "no-referrer",
-  "x-content-type-options": "nosniff",
-  "x-frame-options": "SAMEORIGIN"
-};
+const QUERY_BODY_BYTES = 64 * 1024;
+// A custom logo travels as a data URL of up to 32 MB next to the rest of the job.
+const RENDER_BODY_BYTES = 36 * 1024 * 1024;
+const MAX_LOGO_CHARS = 32 * 1024 * 1024;
+const MAX_TEMPLATE_CHARS = 64 * 1024;
+// Thirty selectable posts at 10,000 characters each, as in validateSelection.
+const MAX_TRANSLATE_CHARS = 300_000;
+const LOGOS = new Set(["official", "keke", "magic", "none", "custom"]);
+const CUSTOM_LOGO = /^data:image\/(?:png|jpeg|webp);base64,/i;
+const LOCAL_TEMPLATE = /^(?:\/?templates?\/|\/).+\.txt$/i;
+const LONG_POLL_SECONDS = 25;
 
-function json(response, status, value) {
-  const body = JSON.stringify(value);
-  response.writeHead(status, {
-    ...SECURITY_HEADERS,
-    "content-type": "application/json; charset=utf-8",
-    "content-length": Buffer.byteLength(body),
-    "cache-control": "no-store"
-  });
-  response.end(body);
-}
-
-function errorJson(response, error) {
-  const declaredStatus = Number(error?.status);
-  const status = declaredStatus || 500;
-  json(response, status, {
-    error: {
-      code: error?.code || (status >= 500 ? "INTERNAL_ERROR" : "BAD_REQUEST"),
-      message: declaredStatus ? error.message : "服务器暂时无法处理请求"
-    }
-  });
-}
-
-async function readJson(request, limit = 1024 * 1024) {
+async function readJson(request, { limit = QUERY_BODY_BYTES, lease } = {}) {
+  const tooLarge = () => httpError("请求内容过大", 413, "PAYLOAD_TOO_LARGE", { closeConnection: true });
+  // Refuse a declared oversize before buffering any of it.
+  if (Number(request.headers["content-length"]) > limit) throw tooLarge();
   const chunks = [];
   let size = 0;
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > limit) {
-      const error = new Error("请求内容过大");
-      error.status = 413;
-      throw error;
+    if (size > limit) throw tooLarge();
+    if (lease && !lease.add(chunk.length)) {
+      throw httpError("服务器正在处理较多大型请求，请稍后重试", 503, "SERVER_BUSY", { closeConnection: true, retryAfter: 5 });
     }
     chunks.push(chunk);
   }
+  let value;
   try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    value = JSON.parse(Buffer.concat(chunks, size).toString("utf8") || "{}");
   } catch {
-    const error = new Error("请求 JSON 格式无效");
-    error.status = 400;
-    throw error;
+    throw httpError("请求 JSON 格式无效", 400, "INVALID_JSON");
   }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw httpError("请求 JSON 格式无效：需要一个对象", 400, "INVALID_JSON");
+  }
+  return value;
 }
 
-async function serveStatic(requestPath, response, publicDir) {
-  const decoded = decodeURIComponent(requestPath);
-  const relative = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
-  const filePath = path.resolve(publicDir, relative);
-  const root = `${path.resolve(publicDir)}${path.sep}`;
-  if (!filePath.startsWith(root)) return false;
-  let info;
-  try {
-    info = await stat(filePath);
-  } catch {
-    return false;
-  }
-  if (!info.isFile()) return false;
-  response.writeHead(200, {
-    ...SECURITY_HEADERS,
-    "content-type": MIME.get(path.extname(filePath).toLowerCase()) || "application/octet-stream",
-    "content-length": info.size,
-    "cache-control": relative.startsWith("cache/") ? "public, max-age=86400" : "no-cache"
-  });
-  if (response.req?.method === "HEAD") return response.end();
-  createReadStream(filePath).pipe(response);
-  return true;
-}
-
-async function readLocalTemplate(value, publicDir, signal, maxBytes = 64 * 1024) {
+async function readLocalTemplate(value, publicDir, signal, maxBytes = MAX_TEMPLATE_CHARS) {
   signal?.throwIfAborted();
   const relative = value.replace(/^\/+/, "");
   const root = `${path.resolve(publicDir)}${path.sep}`;
@@ -104,9 +58,7 @@ async function readLocalTemplate(value, publicDir, signal, maxBytes = 64 * 1024)
   if (/^template\//i.test(relative)) candidates.push(relative.replace(/^template\//i, "templates/"));
   const paths = candidates.map((candidate) => path.resolve(publicDir, candidate));
   if (paths.some((filePath) => !filePath.startsWith(root))) {
-    const error = new Error("模板路径无效");
-    error.status = 400;
-    throw error;
+    throw httpError("模板路径无效", 400, "TEMPLATE_NOT_FOUND");
   }
   let filePath;
   let info;
@@ -123,35 +75,48 @@ async function readLocalTemplate(value, publicDir, signal, maxBytes = 64 * 1024)
       // Try the bundled plural /templates path after the legacy mount path.
     }
   }
-  if (!filePath) {
-    const error = new Error("模板不存在");
-    error.status = 400;
-    throw error;
-  }
-  if (!info.isFile() || info.size > maxBytes) {
-    const error = new Error("模板不存在或文件过大");
-    error.status = 400;
-    throw error;
-  }
+  if (!filePath) throw httpError("模板不存在", 400, "TEMPLATE_NOT_FOUND");
+  if (info.size > maxBytes) throw httpError("模板文件过大", 413, "TEMPLATE_TOO_LARGE");
   signal?.throwIfAborted();
   return readFile(filePath, { encoding: "utf8", signal });
 }
 
 function validateAutoEvent(event) {
-  if (!event || typeof event !== "object") throw new TweetProviderError("缺少任务内容", { status: 400 });
-  if (typeof event.tweet !== "string") throw new TweetProviderError("缺少 tweet 输入", { status: 400 });
+  if (typeof event.tweet !== "string") throw new TweetProviderError("缺少 tweet 输入", { status: 400, code: "INVALID_INPUT" });
+  const translate = typeof event.translate === "string" ? event.translate : "";
+  if (translate.length > MAX_TRANSLATE_CHARS) {
+    throw new TweetProviderError("翻译内容过长", { status: 413, code: "TRANSLATION_TOO_LARGE" });
+  }
+  const template = typeof event.template === "string" ? event.template : "";
+  if (template.length > MAX_TEMPLATE_CHARS) {
+    throw new TweetProviderError("模板文件过大", { status: 413, code: "TEMPLATE_TOO_LARGE" });
+  }
+  const customLogo = typeof event.customLogo === "string" ? event.customLogo : "";
+  if (customLogo.length > MAX_LOGO_CHARS) {
+    throw new TweetProviderError("Logo 的临时出图数据过大", { status: 413, code: "LOGO_TOO_LARGE" });
+  }
   return {
     tweet: event.tweet,
-    translate: typeof event.translate === "string" ? event.translate : "",
-    template: typeof event.template === "string" ? event.template : "",
+    translate,
+    template,
     noLikes: Boolean(event.noLikes),
     logo: typeof event.logo === "string" ? event.logo : "official",
-    customLogo: typeof event.customLogo === "string" ? event.customLogo : "",
-    fontSize: Number(event.fontSize) || 26,
+    customLogo,
+    fontSize: Math.min(36, Math.max(18, Number(event.fontSize) || 26)),
     timeZone: validateTimeZone(event.timeZone),
     language: validateLanguage(event.language),
     selection: validateSelection(event.selection, { optional: true })
   };
+}
+
+// The legacy Bot protocol never rejected a logo it did not know; it simply
+// drew none. Keep that, but never let an arbitrary string reach an <img src>.
+function lenientLogo(event) {
+  if (!LOGOS.has(event.logo) || (event.logo === "custom" && !CUSTOM_LOGO.test(event.customLogo))) {
+    event.logo = "none";
+  }
+  if (event.logo !== "custom") event.customLogo = "";
+  return event;
 }
 
 function validateLanguage(value) {
@@ -199,26 +164,19 @@ function validateRenderEvent(event) {
     }
     normalized.snapshotId = event.snapshotId.toLowerCase();
   }
-  if (normalized.template.length > 64 * 1024) {
-    throw new TweetProviderError("模板文件过大", { status: 413, code: "TEMPLATE_TOO_LARGE" });
-  }
-  if (!new Set(["official", "keke", "magic", "none", "custom"]).has(normalized.logo)) {
+  if (!LOGOS.has(normalized.logo)) {
     throw new TweetProviderError("Logo 选项无效", { status: 400, code: "INVALID_LOGO" });
   }
-  if (normalized.logo === "custom" && !/^data:image\/(?:png|jpeg|webp);base64,/i.test(normalized.customLogo)) {
+  if (normalized.logo === "custom" && !CUSTOM_LOGO.test(normalized.customLogo)) {
     throw new TweetProviderError("自定义 Logo 仅支持 PNG、JPEG 或 WebP", { status: 400, code: "INVALID_LOGO" });
   }
-  if (normalized.customLogo.length > 32 * 1024 * 1024) {
-    throw new TweetProviderError("Logo 的临时出图数据过大", { status: 413, code: "LOGO_TOO_LARGE" });
-  }
-  normalized.fontSize = Math.min(36, Math.max(18, normalized.fontSize));
+  if (normalized.logo !== "custom") normalized.customLogo = "";
   return normalized;
 }
 
 function queryKey(input) {
   try {
-    const query = parseTweetInput(input);
-    return query.kind === "status" ? `status:${query.id}` : `profile:${query.screenName.toLowerCase()}`;
+    return tweetQueryKey(input);
   } catch {
     return null;
   }
@@ -242,10 +200,35 @@ function validateSelectedTweets(data, selection) {
   }
 }
 
-async function resolveTemplate(value, { fetchImpl, publicDir, signal }) {
+// The names this deployment answers to, as the client and any proxy saw them.
+function requestHosts(request) {
+  return new Set([request.headers.host, request.headers["x-forwarded-host"]]
+    .flatMap((value) => String(value || "").split(","))
+    .map((host) => host.trim().toLowerCase())
+    .filter(Boolean));
+}
+
+async function resolveTemplate(value, { fetchImpl, publicDir, signal, selfHosts = new Set() }) {
   signal?.throwIfAborted();
-  if (/^https:\/\//i.test(value)) return fetchTemplate(value, { fetchImpl, signal });
-  if (/^(?:\/?template\/|\/).+\.txt$/i.test(value)) return readLocalTemplate(value, publicDir, signal);
+  if (/^https?:\/\//i.test(value)) {
+    let url;
+    let pathname;
+    try {
+      url = new URL(value);
+      pathname = decodeURIComponent(url.pathname);
+    } catch {
+      throw new RemoteError("无效的远程地址", { status: 400, code: "INVALID_REMOTE_URL" });
+    }
+    // A Bot configured with this deployment's own address reads the bundled
+    // file directly instead of looping back out through the public internet.
+    if (selfHosts.has(url.host.toLowerCase()) && LOCAL_TEMPLATE.test(pathname)) {
+      return readLocalTemplate(pathname, publicDir, signal);
+    }
+    // Old Bot configurations still say http://; every allowed host serves HTTPS.
+    url.protocol = "https:";
+    return fetchTemplate(url.href, { fetchImpl, signal });
+  }
+  if (LOCAL_TEMPLATE.test(value)) return readLocalTemplate(value, publicDir, signal);
   return value;
 }
 
@@ -271,43 +254,73 @@ export function createTweetToasterServer({
   publicDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../Matsuri_translation/frontend"),
   cacheDir = path.join(publicDir, "cache"),
   fetchImpl = globalThis.fetch,
-  snapshots = new MemorySnapshotStore()
+  snapshots = new MemorySnapshotStore(),
+  media = new MediaProxy({ fetchImpl }),
+  // Per-client rate limits (a ClientLimits). Left out, nothing is rate limited.
+  limits = null,
+  // Bytes of request bodies that may be held by reads and queued jobs at once.
+  bodyBudget = new ByteBudget(128 * 1024 * 1024)
 }) {
   if (!provider || !jobs || !renderBot) throw new Error("provider、jobs 和 renderBot 均为必填项");
 
-  const server = http.createServer(async (request, response) => {
-    const requestUrl = new URL(request.url, "http://localhost");
+  // The caching provider answers repeats with the same frozen object. Reusing
+  // its snapshot keeps a burst of identical queries from evicting other users'.
+  const knownSnapshots = new WeakMap();
+  const snapshotFor = (data) => {
+    const known = data && typeof data === "object" ? knownSnapshots.get(data) : undefined;
+    if (known && snapshots.has?.(known)) return known;
+    const id = snapshots.add(data);
+    if (Object.isFrozen(data)) knownSnapshots.set(data, id);
+    return id;
+  };
+
+  async function handle(request, response) {
+    const { method } = request;
+    if (method !== "GET" && method !== "HEAD" && method !== "POST") {
+      throw httpError("不支持的请求方法", 405, "METHOD_NOT_ALLOWED", { allow: "GET, HEAD, POST" });
+    }
+    const reading = method !== "POST";
+    // Route only origin-form targets. Left to new URL(), "//host/x" names
+    // another authority and "//[" throws, which must never escape a handler.
+    const target = String(request.url || "/");
+    if (!target.startsWith("/")) throw httpError("请求路径无效", 400, "BAD_REQUEST");
+    let requestUrl;
     try {
-      if (request.method === "GET" && requestUrl.pathname === "/api/health") {
-        return json(response, 200, { status: "ok", version: "2.0.0" });
-      }
+      requestUrl = new URL(target.replace(/^\/+/, "/"), "http://localhost");
+    } catch {
+      throw httpError("请求路径无效", 400, "BAD_REQUEST");
+    }
+    const { pathname } = requestUrl;
 
-      if (request.method === "POST" && requestUrl.pathname === "/api/tweet") {
-        const body = await readJson(request);
-        const data = await whileConnected(response, (signal) => provider.fetchTweet(body.url ?? body.input, { signal }));
-        if (response.destroyed) return;
-        const snapshotId = snapshots.add(data);
-        return json(response, 200, { ...data, snapshotId });
-      }
+    if (reading && pathname === "/api/health") {
+      return sendJson(response, 200, { status: "ok", version: VERSION });
+    }
 
-      if (request.method === "POST" && requestUrl.pathname === "/api/auto") {
-        const event = validateAutoEvent(await readJson(request, 36 * 1024 * 1024));
-        const taskId = jobs.add(async ({ signal }) => {
-          const data = await provider.fetchTweet(event.tweet, { signal });
-          validateSelectedTweets(data, event.selection);
-          const template = await resolveTemplate(event.template, { fetchImpl, publicDir, signal });
-          signal.throwIfAborted();
-          return renderBot({ data, ...event, template }, { signal });
-        });
-        return json(response, 200, { task_id: taskId });
-      }
+    if (method === "POST" && pathname === "/api/tweet") {
+      assertNotCrossSite(request);
+      limits?.consume("query", limits.identify(request));
+      const body = await readJson(request);
+      const data = await whileConnected(response, (signal) => provider.fetchTweet(body.url ?? body.input, { signal }));
+      if (response.destroyed) return;
+      return sendJson(response, 200, { ...data, snapshotId: snapshotFor(data) });
+    }
 
-      if (request.method === "POST" && requestUrl.pathname === "/api/render") {
-        const event = validateRenderEvent(await readJson(request, 36 * 1024 * 1024));
+    if (method === "POST" && (pathname === "/api/auto" || pathname === "/api/render")) {
+      assertNotCrossSite(request);
+      const client = limits?.identify(request) ?? null;
+      limits?.consume("render", client);
+      // The body stays in memory until its job has finished, so it is charged
+      // against a shared budget from the first byte until the job settles.
+      const lease = bodyBudget.lease();
+      let admitted = false;
+      try {
+        const body = await readJson(request, { limit: RENDER_BODY_BYTES, lease });
+        const browser = pathname === "/api/render";
+        const event = browser ? validateRenderEvent(body) : lenientLogo(validateAutoEvent(body));
         // Capture a private data copy before admission. Cache eviction while a
         // job waits must not change the exact preview it was asked to export.
-        const snapshot = event.snapshotId ? snapshots.get(event.snapshotId) : null;
-        if (event.snapshotId && !snapshot) {
+        const snapshot = browser && event.snapshotId ? snapshots.get(event.snapshotId) : null;
+        if (browser && event.snapshotId && !snapshot) {
           throw new TweetProviderError("查询快照已过期；请先复制保存翻译，再重新查询后下载", {
             status: 409, code: "SNAPSHOT_EXPIRED"
           });
@@ -316,67 +329,104 @@ export function createTweetToasterServer({
           validateSnapshotSource(snapshot, event.tweet);
           validateSelectedTweets(snapshot, event.selection);
         }
+        const selfHosts = requestHosts(request);
         const taskId = jobs.add(async ({ signal }) => {
           const data = snapshot || await provider.fetchTweet(event.tweet, { signal });
           validateSelectedTweets(data, event.selection);
-          const template = await resolveTemplate(event.template, { fetchImpl, publicDir, signal });
+          const template = await resolveTemplate(event.template, { fetchImpl, publicDir, signal, selfHosts });
           signal.throwIfAborted();
           return renderBot({ data, ...event, template }, { signal });
-        });
-        return json(response, 200, { task_id: taskId });
+        }, { owner: client, onSettle: lease.release });
+        admitted = true;
+        return sendJson(response, 200, { task_id: taskId });
+      } finally {
+        if (!admitted) lease.release();
       }
-
-      if (request.method === "POST" && requestUrl.pathname === "/api/tasks") {
-        const body = await readJson(request);
-        const taskId = jobs.add(async ({ signal }) => JSON.stringify(await provider.fetchTweet(body.url, { signal })));
-        return json(response, 200, { task_id: taskId });
-      }
-
-      if (request.method === "GET" && requestUrl.pathname.startsWith("/api/get_task=")) {
-        const taskId = requestUrl.pathname.slice("/api/get_task=".length);
-        const task = jobs.get(taskId);
-        return json(response, 200, {
-          task_id: taskId,
-          state: task.state,
-          result: task.result,
-          error: task.error || undefined,
-          code: task.code || undefined
-        });
-      }
-
-      if (request.method === "GET" && requestUrl.pathname === "/api/media") {
-        const remote = requestUrl.searchParams.get("url") || "";
-        const image = await whileConnected(response, (signal) => fetchImage(remote, { fetchImpl, signal }));
-        response.writeHead(200, {
-          ...SECURITY_HEADERS,
-          "content-type": image.contentType,
-          "content-length": image.bytes.length,
-          "cache-control": image.cacheControl
-        });
-        return response.end(image.bytes);
-      }
-
-      if ((request.method === "GET" || request.method === "HEAD") && requestUrl.pathname.startsWith("/cache/") &&
-          await serveStatic(requestUrl.pathname.slice("/cache".length), response, cacheDir)) {
-        return;
-      }
-
-      if ((request.method === "GET" || request.method === "HEAD") && requestUrl.pathname.startsWith("/template/") &&
-          await serveStatic(requestUrl.pathname.slice("/template".length), response, path.join(publicDir, "templates"))) {
-        return;
-      }
-
-      if ((request.method === "GET" || request.method === "HEAD") && await serveStatic(requestUrl.pathname, response, publicDir)) {
-        return;
-      }
-
-      json(response, 404, { error: { code: "NOT_FOUND", message: "接口不存在" } });
-    } catch (error) {
-      if (response.destroyed) return;
-      if ((Number(error?.status) || 500) >= 500) console.error(error);
-      errorJson(response, error);
     }
+
+    if (method === "POST" && pathname === "/api/tasks") {
+      assertNotCrossSite(request);
+      const client = limits?.identify(request) ?? null;
+      limits?.consume("query", client);
+      const body = await readJson(request);
+      const taskId = jobs.add(
+        async ({ signal }) => JSON.stringify(await provider.fetchTweet(body.url, { signal })),
+        { owner: client }
+      );
+      return sendJson(response, 200, { task_id: taskId });
+    }
+
+    if (reading && pathname.startsWith("/api/get_task=")) {
+      const taskId = pathname.slice("/api/get_task=".length);
+      // Optional long poll: ?wait=<seconds> answers the moment the job ends,
+      // instead of the client asking again several times a second.
+      const wait = Math.min(LONG_POLL_SECONDS, Number(requestUrl.searchParams.get("wait")) || 0);
+      if (wait > 0 && typeof jobs.wait === "function") {
+        await whileConnected(response, (signal) => jobs.wait(taskId, wait * 1000, { signal }));
+        if (response.destroyed) return;
+      }
+      const task = jobs.get(taskId);
+      return sendJson(response, 200, {
+        task_id: taskId,
+        state: task.state,
+        result: task.result,
+        error: task.error || undefined,
+        code: task.code || undefined
+      });
+    }
+
+    if (reading && pathname === "/api/media") {
+      assertNotCrossSite(request);
+      limits?.consume("media", limits.identify(request));
+      const remote = requestUrl.searchParams.get("url") || "";
+      const image = await whileConnected(response, (signal) => media.get(remote, { signal }));
+      if (response.destroyed) return;
+      response.writeHead(200, {
+        ...SECURITY_HEADERS,
+        "content-type": image.contentType,
+        "content-length": image.bytes.length,
+        "cache-control": image.cacheControl,
+        "cross-origin-resource-policy": "same-origin"
+      });
+      return response.end(method === "HEAD" ? undefined : image.bytes);
+    }
+
+    if (reading) {
+      // Generated PNGs may show unpublished translations; keep them out of shared caches.
+      if (pathname.startsWith("/cache/") &&
+          await serveStatic(request, response, cacheDir, pathname.slice("/cache".length), { cacheControl: "private, no-store" })) {
+        return;
+      }
+      if (pathname.startsWith("/template/") &&
+          await serveStatic(request, response, path.join(publicDir, "templates"), pathname.slice("/template".length))) {
+        return;
+      }
+      if (await serveStatic(request, response, publicDir, pathname)) return;
+    }
+
+    throw httpError("接口不存在", 404, "NOT_FOUND");
+  }
+
+  const server = http.createServer((request, response) => {
+    // Every failure, synchronous or not, ends here: an unhandled rejection in
+    // a request handler would take the whole process down.
+    handle(request, response).catch((error) => {
+      if (response.destroyed || response.writableEnded) return;
+      const status = Number(error?.status);
+      if (!(status >= 400 && status < 500)) {
+        // Expected upstream trouble is one line; only real bugs get a stack.
+        console.error(status ? `${request.method} ${request.url}: ${error.code || status} ${error.message}` : error);
+      }
+      if (response.headersSent) return response.destroy();
+      sendError(response, error);
+    });
   });
+  // Headers must arrive promptly; a body may take the default five minutes,
+  // because a large logo over a slow mobile uplink legitimately does.
+  // keepAliveTimeout outlasts the idle timeout of common reverse proxies, so
+  // they never reuse a socket this server has just closed.
+  server.headersTimeout = 20_000;
+  server.keepAliveTimeout = 65_000;
   server.once("close", () => snapshots.close());
   return server;
 }

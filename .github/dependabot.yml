@@ -1,0 +1,24 @@
+version: 2
+updates:
+  # Workflow actions are pinned to commits; this keeps the pins current.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns:
+          - "*"
+
+  # The Node.js base image of the published container.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+
+  # playwright-core is the only dependency. Its version must equal the
+  # mcr.microsoft.com/playwright tag in both workflows: bump them together.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly

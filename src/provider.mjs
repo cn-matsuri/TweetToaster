@@ -1,4 +1,6 @@
 import { BlockList, isIP } from "node:net";
+import { performance } from "node:perf_hooks";
+import { Semaphore, SharedFlights } from "./limits.mjs";
 import { cancelResponseBody, readLimitedBody, requestScope } from "./request.mjs";
 
 const PRIVATE_ADDRESSES = new BlockList();
@@ -19,27 +21,32 @@ export class TweetProviderError extends Error {
   }
 }
 
-const SERVICE_HOST = "(?:www\\.|mobile\\.)?(?:x\\.com|twitter\\.com|fixupx\\.com|fxtwitter\\.com)";
-const STATUS_URL = new RegExp(`^(?:https?://)?${SERVICE_HOST}/([^/?#]+)/status(?:es)?/(\\d+)(?:[/?#].*)?$`, "i");
+const SERVICE_HOST = "(?:www\\.|mobile\\.|m\\.)?(?:x\\.com|twitter\\.com|fixupx\\.com|fxtwitter\\.com|vxtwitter\\.com|fixvx\\.com)";
+// x.com/i/web/status/<id> is what the apps hand out when the author is unknown.
+const STATUS_URL = new RegExp(`^(?:https?://)?${SERVICE_HOST}/((?:i/web|[^/?#]+))/status(?:es)?/(\\d{1,20})(?:[/?#].*)?$`, "i");
 const PROFILE_URL = new RegExp(`^(?:https?://)?${SERVICE_HOST}/@?([A-Za-z0-9_]{1,15})(?:[/?#].*)?$`, "i");
 const HANDLE = /^@?([A-Za-z0-9_]{1,15})$/;
+// "看看这条 https://x.com/…，很有趣": share sheets and chats wrap the link in a
+// sentence. The link must start its own token, so a look-alike host or another
+// site's path that merely contains "x.com/" is never picked up.
+const URL_IN_TEXT = new RegExp(`(?<![A-Za-z0-9_./-])(?:https?://)?${SERVICE_HOST}/[A-Za-z0-9_@/?&=%.~+#:-]+`, "i");
 const RESERVED_PROFILE_PATHS = new Set(["compose", "explore", "home", "i", "intent", "messages", "notifications", "search", "settings"]);
 
-export function parseTweetInput(value) {
-  if (typeof value !== "string") {
-    throw new TweetProviderError("请输入 X 用户名、主页或推文链接", { status: 400, code: "INVALID_INPUT" });
-  }
-  const input = value.trim();
+function parseExactInput(input) {
   const statusMatch = input.match(STATUS_URL);
   if (statusMatch) {
+    const screenName = statusMatch[1].toLowerCase() === "i/web" ? "i" : statusMatch[1];
     return {
       kind: "status",
       id: statusMatch[2],
-      screenName: statusMatch[1],
-      canonicalUrl: `https://x.com/${statusMatch[1]}/status/${statusMatch[2]}`
+      screenName,
+      canonicalUrl: `https://x.com/${screenName}/status/${statusMatch[2]}`
     };
   }
 
+  // A malformed post link is a mistake to report, not a request for the
+  // author's whole timeline.
+  if (/\/status(?:es)?(?:\/|$)/i.test(input)) return null;
   const profileMatch = input.match(PROFILE_URL) || input.match(HANDLE);
   const screenName = profileMatch?.[1];
   if (screenName && !RESERVED_PROFILE_PATHS.has(screenName.toLowerCase())) {
@@ -50,11 +57,27 @@ export function parseTweetInput(value) {
       canonicalUrl: `https://x.com/${screenName}`
     };
   }
+  return null;
+}
 
+export function parseTweetInput(value) {
+  if (typeof value !== "string" || value.length > 2048) {
+    throw new TweetProviderError("请输入 X 用户名、主页或推文链接", { status: 400, code: "INVALID_INPUT" });
+  }
+  const input = value.trim();
+  const embedded = input.match(URL_IN_TEXT)?.[0].replace(/[.~+#:?&=-]+$/, "");
+  const parsed = parseExactInput(input) || (embedded && embedded !== input ? parseExactInput(embedded) : null);
+  if (parsed) return parsed;
   throw new TweetProviderError("请输入 @用户名、X 主页，或具体推文链接；https:// 可以省略", {
     status: 400,
     code: "INVALID_INPUT"
   });
+}
+
+/** Two inputs with the same key name the same upstream resource. */
+export function tweetQueryKey(input) {
+  const query = typeof input === "string" ? parseTweetInput(input) : input;
+  return query.kind === "status" ? `status:${query.id}` : `profile:${query.screenName.toLowerCase()}`;
 }
 
 export function parseTweetUrl(value) {
@@ -374,6 +397,64 @@ export class FxTwitterProvider {
     } finally {
       scope.dispose();
     }
+  }
+}
+
+function deepFreeze(value) {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) deepFreeze(child);
+  }
+  return value;
+}
+
+/**
+ * Keeps a public instance from hammering the free upstream API. Identical
+ * queries arriving together share one request, a short-lived cache answers
+ * repeats, and total upstream concurrency is capped. Results are frozen: a
+ * cache hit returns the very same object, which callers can rely on to
+ * recognise data they have already seen.
+ */
+export class CachedTweetProvider {
+  #entries = new Map();
+  #flights = new SharedFlights();
+
+  constructor(provider, {
+    ttlMs = 30_000, maxEntries = 500, maxConcurrent = 8, maxQueue = 64, now = () => performance.now()
+  } = {}) {
+    if (typeof provider?.fetchTweet !== "function") throw new TypeError("provider must implement fetchTweet");
+    this.provider = provider;
+    this.ttlMs = ttlMs;
+    this.maxEntries = maxEntries;
+    this.now = now;
+    this.gate = new Semaphore(maxConcurrent, {
+      maxQueue,
+      busy: () => new TweetProviderError("当前查询人数较多，请稍后重试", { status: 503, code: "PROVIDER_BUSY" })
+    });
+  }
+
+  get size() { return this.#entries.size; }
+
+  async fetchTweet(input, { signal } = {}) {
+    signal?.throwIfAborted();
+    const key = tweetQueryKey(input); // Rejects invalid input before it can occupy a slot.
+    const cached = this.#entries.get(key);
+    if (cached) {
+      if (cached.expiresAt > this.now()) return cached.data;
+      this.#entries.delete(key);
+    }
+    return this.#flights.run(key, async (shared) => {
+      const data = deepFreeze(await this.gate.run(() => this.provider.fetchTweet(input, { signal: shared }), { signal: shared }));
+      if (this.ttlMs > 0 && this.maxEntries > 0) {
+        while (this.#entries.size >= this.maxEntries) this.#entries.delete(this.#entries.keys().next().value);
+        this.#entries.set(key, { data, expiresAt: this.now() + this.ttlMs });
+      }
+      return data;
+    }, { signal });
+  }
+
+  clear() {
+    this.#entries.clear();
   }
 }
 

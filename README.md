@@ -23,7 +23,7 @@
 - 界面支持 EN / 中文切换，并在当前浏览器记住语言选择；不会改写翻译内容、Logo 或模板素材
 - 手机首页直接输入链接；编辑与预览一键切换，桌面同时对照两栏，长图按屏幕宽度缩放而不改变下载尺寸
 - 接受 `7216_2nd`、`@7216_2nd`、`x.com/7216_2nd` 等主页输入
-- 接受带或不带 `https://` 的 `x.com/.../status/...`、`twitter.com/.../status/...` 单推链接
+- 接受带或不带 `https://` 的 `x.com/.../status/...`、`twitter.com/.../status/...` 单推链接；夹在一句话里的分享链接、`x.com/i/web/status/...` 以及 fxtwitter / vxtwitter / fixvx 等镜像域名同样识别
 - 主页模式只列出该账号本人发布的近期公开推文，不把转推的其他作者混入列表；本人推文中的引用仍保留。默认预览前三条，可任意勾选
 - 单推模式同时列出上下文、目标推文和其他用户回复，可逐条选择、逐条翻译
 - 保留旧版翻译组 Logo 和 `{T}` HTML 模板，并内置、逐份验证 [toastTemplates](https://github.com/cn-matsuri/toastTemplates) 的 49 个可见模板
@@ -35,6 +35,9 @@
 - 兼容旧 Bot 的 `/api/auto` + `/api/get_task=<id>` 异步协议
 - 默认使用免费公开的 FxTwitter/FxEmbed API，可切换到自建实例
 - 网页下载使用查询时的短期快照，主页更新不会漏掉已选推文；上游用户名读取暂时失败时会校验账号后尝试 ID 接口
+- 译文按推文自动保存在浏览器：刷新页面、手机浏览器回收标签页、快照过期或服务器重启后都会自动找回，不必再手动复制粘贴；地址栏会带上当前查询，刷新即回到同一批推文
+- 导出完成后提供“分享 / 存相册”（系统分享面板）和“打开图片”，在微信等无法下载文件的内置浏览器里也能长按保存
+- 超长图按完整高度正确截取；高度超过上限时明确提示减少推文，而不是输出错乱的图片
 
 ## 直接部署预构建镜像
 
@@ -45,6 +48,10 @@ docker run -d \
   --name tweettoaster \
   --restart unless-stopped \
   --shm-size=512m \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges:true \
+  --pids-limit=1024 \
+  --memory=2g \
   -p 127.0.0.1:8082:8082 \
   -v tweet-cache:/app/Matsuri_translation/frontend/cache \
   ghcr.io/cn-matsuri/tweettoaster:latest
@@ -64,6 +71,20 @@ curl http://127.0.0.1:8082/api/health
 
 在 Nginx、Caddy 或 Cloudflare Tunnel 中把域名反代到 `127.0.0.1:8082` 即可。默认只监听本机，避免绕过反向代理直接暴露端口。
 
+### 公开部署须知
+
+程序自带面向公网的保护：按访客限流、每个访客的并发任务上限、相同查询的缓存与合并、图片代理的白名单与缓存、请求体内存预算、出图高度上限，以及拒绝其他网站发起的跨站请求。要让它们按“每个访客”生效，需要注意三件事：
+
+1. **反向代理必须传递访客地址。** Cloudflare 会自动带上 `CF-Connecting-IP`；Nginx 需要加上
+   `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 和 `proxy_set_header Host $host;`。
+   只有来自本机或内网的代理（回环、Docker 网桥等）传来的这些头才会被信任，直连公网的客户端无法伪造。
+   如果代理没有传递访客地址，日志会给出一次提示，此时只有全局上限生效，按访客的限流不会生效。
+2. **不要让源站绕过代理被直接访问。** 端口只绑定 `127.0.0.1`（见上），或在防火墙里只放行 Cloudflare 的地址段。
+3. **定期更新镜像。** Chromium 在构建镜像时从 Debian 安全源安装，`latest` 每周一会从零重建一次。
+   服务器上执行 `docker compose pull && docker compose up -d` 即可拿到最新的浏览器安全修复。
+
+同一台机器上的 Bot 通过 `http://127.0.0.1:8082` 调用时不受限流；部署在别处的 Bot 可以把它的出口 IP 写进 `RATE_LIMIT_ALLOWLIST`。HTTPS 与 HSTS 请在 Cloudflare 或反向代理上开启。
+
 ### 环境变量
 
 | 变量 | 默认值 | 用途 |
@@ -75,7 +96,19 @@ curl http://127.0.0.1:8082/api/health
 | `TWEET_PROVIDER_TIMEOUT_MS` | `15000` | 数据源超时毫秒数 |
 | `TWEET_TIMELINE_COUNT` | `12` | 主页最多显示的本人近期推文数，范围 1–20；过滤上游转推后可能少于此数，不自动翻页补齐 |
 | `TWEET_REPLY_COUNT` | `20` | 单推最多显示的回复数，范围 0–30 |
-| `TEMPLATE_ALLOWED_HOSTS` | `x.wudifeixue.com,raw.githubusercontent.com` | Bot 可下载模板的 HTTPS 域名白名单 |
+| `TEMPLATE_ALLOWED_HOSTS` | `x.wudifeixue.com,tweet.wudifeixue.com,raw.githubusercontent.com` | Bot 可下载模板的 HTTPS 域名白名单 |
+| `TRUST_PROXY` | `auto` | 是否采信反向代理传来的访客地址。`auto`：仅当直接对端是本机或内网地址时采信；`true`：始终采信；`false`：从不采信 |
+| `RATE_LIMIT_QUERY` | `40` | 每个访客每分钟的查询次数（`/api/tweet`、`/api/tasks`）；`0` 为不限 |
+| `RATE_LIMIT_RENDER` | `30` | 每个访客每分钟的出图次数（`/api/render`、`/api/auto`）；`0` 为不限 |
+| `RATE_LIMIT_MEDIA` | `600` | 每个访客每分钟的图片代理请求数；`0` 为不限 |
+| `RATE_LIMIT_ALLOWLIST` | 空 | 不受限流的 IP 或 CIDR，逗号分隔，例如 Bot 服务器的地址 |
+| `MAX_JOBS_PER_CLIENT` | `3` | 每个访客同时处理中的任务数；`0` 为不限 |
+| `TWEET_CACHE_SECONDS` | `30` | 相同查询结果的缓存秒数；`0` 只合并同时发生的相同查询 |
+| `TWEET_PROVIDER_CONCURRENCY` | `8` | 同时向数据源发出的请求数上限 |
+| `SNAPSHOT_TTL_MINUTES` / `SNAPSHOT_MAX_ENTRIES` / `SNAPSHOT_MAX_MB` | `180` / `2000` / `64` | 查询快照的保留时间、数量和内存上限 |
+| `MEDIA_CACHE_MB` | `64` | 图片代理的内存缓存上限；`0` 关闭缓存 |
+| `REQUEST_MEMORY_MB` | `128` | 读取中和排队中的出图请求体（主要是自定义 Logo）合计可占用的内存 |
+| `RENDER_MAX_HEIGHT` | `20000` | 出图的最大高度（CSS 像素，PNG 为其两倍）；超过时返回 `IMAGE_TOO_TALL` |
 
 ## Bot API 兼容
 
@@ -94,11 +127,13 @@ Content-Type: application/json
 }
 ```
 
-返回 `200 {"task_id":"..."}`。轮询 `GET /api/get_task=<task_id>`；成功时 `state` 为 `SUCCESS`，`result` 是文件名，图片位于 `/cache/<result>.png`。
+返回 `200 {"task_id":"..."}`。轮询 `GET /api/get_task=<task_id>`；成功时 `state` 为 `SUCCESS`，`result` 是文件名，图片位于 `/cache/<result>.png`。文件名是不可猜测的随机串，请原样使用，不要假定它的格式。
+
+轮询时可以加上 `?wait=<秒>`（最多 25）：服务器会在任务结束的那一刻立即应答，等待时间用完则返回当前状态。不带该参数的旧客户端行为不变。
 
 任务从提交起最多处理 **45 秒**，包括排队、获取推文、模板和截图。超时返回 `state: "FAILURE"`、`code: "JOB_TIMEOUT"`，`error` / `result` 为可读错误信息；Bot 应在 `SUCCESS` 或 `FAILURE` 时停止轮询。不存在或已过期的任务返回 `FAILURE` / `JOB_NOT_FOUND`，不会无限停留在 `PENDING`。
 
-单进程最多接纳 50 个未释放资源的任务，Chromium 串行截图；满载时创建任务返回 `503 QUEUE_FULL`。超时会取消网络请求、移除等待中的截图，并终止正在卡住的浏览器进程。**只有实际工作清理完成才归还名额**，不能通过删除任务记录绕过容量限制。进程内最多保留 500 条任务记录，已完成结果通常保留 1 小时（从完成时计时，容量满时提前淘汰旧结果）；重启后任务记录不保留，需要重新提交。
+单进程最多接纳 50 个未释放资源的任务，Chromium 串行截图；满载时创建任务返回 `503 QUEUE_FULL`。来自公网的调用方还受按访客的限制：超过每分钟次数返回 `429 RATE_LIMITED`（带 `Retry-After`），同时处理中的任务超过上限返回 `429 TOO_MANY_JOBS`；本机调用和 `RATE_LIMIT_ALLOWLIST` 中的地址不受这两项限制。超时会取消网络请求、移除等待中的截图，并终止正在卡住的浏览器进程。**只有实际工作清理完成才归还名额**，不能通过删除任务记录绕过容量限制。进程内最多保留 500 条任务记录，已完成结果通常保留 1 小时（从完成时计时，容量满时提前淘汰旧结果）；重启后任务记录不保留，需要重新提交。
 
 旧 Bot 的多条翻译格式继续可用：
 
@@ -109,11 +144,13 @@ Content-Type: application/json
 第二条翻译
 ```
 
-`tweet` 现在也可以传主页或用户名。`template` 可留空、直接传模板 HTML、传 `/template/name.txt` 本地路径，或传白名单内的 HTTPS 模板地址。远程模板限制为 64 KB，并拒绝内网地址。
+`tweet` 现在也可以传主页或用户名。`template` 可留空、直接传模板 HTML、传 `/template/name.txt` 本地路径，或传白名单内的 HTTPS 模板地址。远程模板限制为 64 KB，并拒绝内网地址。指向本部署自身域名的模板地址会直接读取内置文件；旧配置里的 `http://` 地址会按 HTTPS 获取。
+
+多条翻译时，非目标推文沿用模板的第二个样式；但内置模板的第二个样式（“回复覆盖”）是为旧版网页截图设计的绝对定位覆盖层，在现在的卡片上会被裁掉，因此这类样式会改用第一个样式，保证译文完整显示。图片高度超过 `RENDER_MAX_HEIGHT` 时任务以 `IMAGE_TOO_TALL` 失败。
 
 Bot 可选传入 `timeZone`（例如 `Asia/Shanghai`、`Asia/Tokyo`、`America/New_York`）指定图片中的时区；省略时保留旧版的服务器默认时区。网页下载会自动传入预览所用的浏览器时区。无效时区返回 `400 INVALID_TIME_ZONE`。
 
-网页查询 `/api/tweet` 会返回 `snapshotId`，随后 `/api/render` 携带它，确保原文、计数和选择与预览一致，不在下载时重新抓取主页。快照只包含公开推文，不包含翻译或自定义 Logo；内存中最多 100 份 / 32 MiB，保留 30 分钟，重启后失效。过期或被容量淘汰时返回 `409 SNAPSHOT_EXPIRED`，编辑区仍保留翻译，请先复制保存再重新查询。旧客户端不传该字段仍兼容；任何选中项缺失都会明确报错，不会静默少出几条。
+网页查询 `/api/tweet` 会返回 `snapshotId`，随后 `/api/render` 携带它，确保原文、计数和选择与预览一致，不在下载时重新抓取主页。快照只包含公开推文，不包含翻译或自定义 Logo；默认在内存中最多保留 2000 份 / 64 MiB、3 小时，重启后失效。过期或被容量淘汰时接口返回 `409 SNAPSHOT_EXPIRED`，网页会自动重新读取同一查询并保留译文与勾选：内容没有变化就直接完成下载；推文正文有变化或有选中项消失时，会更新预览并请用户确认后再下载。旧客户端不传该字段仍兼容；任何选中项缺失都会明确报错，不会静默少出几条。
 
 经过整理的 [toastTemplates](https://github.com/cn-matsuri/toastTemplates) 已随程序和预构建镜像发布，无需在服务器再 clone。`/template/*.txt`、`/templates/*.txt`、`?template=/template/*.txt` 和旧模板的多样式注释格式继续兼容。维护者可以在相邻源码目录运行 `pnpm templates:sync` 重新导入上游目录；生成的 `frontend/templates/` 不包含废弃的 25 MB 远程字体。
 
@@ -123,9 +160,10 @@ Bot 可选传入 `timeZone`（例如 `Asia/Shanghai`、`Asia/Tokyo`、`America/N
 
 - 自定义 Logo 仅接受 PNG、JPEG、WebP，保留原图尺寸和比例。
 - 本地素材没有 50 KB 的产品限制，实际容量由浏览器配额决定；服务器不会建立用户素材库副本。
-- 下载 PNG 时，当前 Logo 会临时随出图请求送入同一台 TweetToaster 的 Chromium 进程，任务结束后不保留。为防止单次请求耗尽公共服务内存，临时出图数据上限为 32 MB。
+- 下载 PNG 时，当前 Logo 会临时随出图请求送入同一台 TweetToaster 的 Chromium 进程，任务结束后不保留。为防止单次请求耗尽公共服务内存，临时出图数据上限为 32 MB（约合 23 MB 的图片文件，上传时即会提示），所有请求合计受 `REQUEST_MEMORY_MB` 约束。
 - 如果未来实现账户/服务端同步，服务端持久化 Logo 应另行执行 50 KB 限制；当前版本没有服务端同步。
-- 高级模板必须包含 `{T}`。输入会自动保存草稿，也可以命名保存多份模板；危险标签、事件属性和远程资源会在出图前移除。
+- 高级模板必须包含 `{T}`。输入会自动保存草稿，也可以命名保存多份模板；危险标签、事件属性和远程资源会在出图前移除，模板内容只能绘制在自己的落款区域内，无法覆盖推文原文。
+- 译文草稿按推文保存在浏览器的 localStorage 中（最多 300 条、30 天），不会上传；清除站点数据即可删除。
 
 ## 本地开发与测试
 
@@ -147,6 +185,10 @@ pnpm test:live
 PR 会执行单元测试、浏览器下载回归、依赖审计，以及 amd64/arm64 镜像构建。回归测试会用 Chromium 逐一真实渲染全部 51 个模板入口，并检查素材加载、原始尺寸、宽高比和 640px 出图面溢出；另有超过 2 MB 的浏览器本地 Logo 与模板刷新持久化测试。
 
 任务生命周期回归覆盖：队列满载、超时后的真实资源释放、响应内容读取卡住、浏览器渲染卡住后恢复、终止任务不产生迟到的 PNG，以及旧 Bot 的失败轮询协议。
+
+公开部署相关的回归覆盖：畸形请求不会使进程退出、跨站请求与图片盗链被拒绝、限流与并发上限、请求体内存预算、图片代理的错误码与缓存、超长图完整截取与高度上限、模板无法覆盖推文、译文在刷新后恢复，以及快照过期后的自动恢复。WebKit 套件（`pnpm test:webkit`）在 iPhone 尺寸下重复其中的浏览器部分。
+
+镜像发布前还会用 `compose.yaml` 中的容器限制启动一次真实镜像，经 Bot API 完成一次 Chromium 出图（`scripts/smoke-test.mjs`）。对任意正在运行的实例也可以执行 `pnpm test:smoke http://127.0.0.1:8082`，它会真实请求一条推文并生成一张图片。
 
 ## 数据源与费用
 

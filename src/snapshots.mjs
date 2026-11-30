@@ -50,6 +50,12 @@ export class MemorySnapshotStore {
     return entry ? JSON.parse(entry.bytes.toString("utf8")) : null;
   }
 
+  /** Whether `id` is still stored, without paying for a private copy. */
+  has(id) {
+    this.prune();
+    return this.#entries.has(id);
+  }
+
   #delete(id) {
     const entry = this.#entries.get(id);
     if (!entry) return;

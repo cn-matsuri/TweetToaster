@@ -3,14 +3,34 @@ services:
     image: ghcr.io/cn-matsuri/tweettoaster:${TWEETTOASTER_TAG:-latest}
     pull_policy: always
     restart: unless-stopped
+    # Loopback only: put Nginx, Caddy or a Cloudflare Tunnel in front, and make
+    # it forward the visitor's address (X-Forwarded-For or CF-Connecting-IP) so
+    # that rate limits apply per visitor.
     ports:
       - "127.0.0.1:8082:8082"
     environment:
       PORT: "8082"
       TWEET_PROVIDER_URL: "https://api.fxtwitter.com/2"
+      # Addresses or CIDR ranges that are never rate limited, e.g. your Bot's server.
+      RATE_LIMIT_ALLOWLIST: "${TWEETTOASTER_ALLOWLIST:-}"
     volumes:
       - tweet-cache:/app/Matsuri_translation/frontend/cache
     shm_size: "512mb"
+    # The container renders pictures and HTML supplied by anyone on the
+    # internet in a browser. It needs no privileges, so it gets none, and a
+    # runaway render cannot take the rest of the host down with it.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 1024
+    mem_limit: ${TWEETTOASTER_MEMORY:-2g}
+    stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   tweet-cache:

@@ -2,10 +2,14 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#f7f8fa">
+  <meta name="description" content="TweetToaster 烤推机：为 X / Twitter 推文配上翻译并导出长图。Add translations to X posts and export them as images.">
+  <!-- iOS would otherwise turn numbers in posts into phone links the export never shows. -->
+  <meta name="format-detection" content="telephone=no, date=no, address=no, email=no">
   <title>TweetToaster</title>
   <link rel="icon" type="image/png" href="img/brand-logo.png">
+  <link rel="apple-touch-icon" href="img/brand-logo.png">
   <link rel="stylesheet" href="index.css">
   <script defer src="FileSaver.min.js"></script>
   <script defer src="i18n.js"></script>
@@ -32,8 +36,8 @@
         <form id="tweet-form" class="query-form">
           <label for="tweet-url" data-i18n="query.label">X 主页、@用户名或推文链接</label>
           <div class="query-row">
-            <input id="tweet-url" name="url" type="text" inputmode="url"
-              placeholder="@用户名或 x.com 链接" data-i18n-attr="placeholder:query.placeholder" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+            <input id="tweet-url" name="url" type="text" inputmode="url" enterkeyhint="search"
+              placeholder="@用户名或 x.com 链接" data-i18n-attr="placeholder:query.placeholder" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>
             <button class="primary-button" id="query-button" type="submit" data-i18n="query.button">查询</button>
           </div>
           <p class="field-help" data-i18n="query.help">主页仅显示本人近期推文；链接可省略 https://。</p>
@@ -83,7 +87,6 @@
             <button class="mini-button" id="manage-assets" type="button" data-i18n="assets.manage">管理常用与上传…</button>
             <span id="active-asset-note">保存在此浏览器</span>
           </div>
-          <input id="custom-logo" type="file" accept="image/png,image/jpeg,image/webp" hidden>
           <label class="check-row">
             <input id="show-counts" type="checkbox" checked>
             <span data-i18n="style.showCounts">显示回复、转发和点赞数</span>
@@ -103,7 +106,7 @@
         </section>
 
         <footer data-i18n="footer.privacy">
-          数据仅用于出图，PNG 缓存自动清理。
+          数据仅用于出图，PNG 缓存自动清理；译文草稿只保存在此浏览器。
         </footer>
       </div>
     </section>
@@ -128,6 +131,13 @@
     </section>
     <div class="action-bar" id="action-bar" hidden>
       <div id="export-status" class="status" hidden role="status" aria-live="polite"></div>
+      <div id="export-result" class="status export-result" hidden role="status" aria-live="polite">
+        <span data-i18n="export.done">PNG 已生成</span>
+        <span class="export-result-actions">
+          <button class="mini-button" id="share-image" type="button" hidden>分享…</button>
+          <a class="mini-button" id="open-image" href="#" target="_blank" rel="noopener" data-i18n="export.open">打开图片</a>
+        </span>
+      </div>
       <button class="secondary-button" id="reset-button" type="button" data-i18n="export.reset">重新开始</button>
       <button class="secondary-button" id="show-preview-button" type="button">预览图片</button>
       <button class="primary-button download-button" id="download-button" type="button">下载 PNG</button>
@@ -146,6 +156,7 @@
       <div class="library-toolbar">
         <input id="asset-search" type="search" placeholder="搜索角色、字幕组或模板名称" data-i18n-attr="placeholder:library.search;aria-label:library.search">
         <button class="secondary-button" id="upload-logo" type="button" data-i18n="library.upload">上传 Logo</button>
+        <input id="custom-logo" type="file" accept="image/png,image/jpeg,image/webp" hidden>
       </div>
       <p class="library-privacy" data-i18n="library.privacy">Logo 原图保存在此浏览器，不限 50 KB、保留原尺寸。下载时临时上传用于出图，不在服务器保存素材副本。</p>
       <section id="my-assets-section" hidden>
@@ -164,5 +175,8 @@
       </section>
     </div>
   </dialog>
+  <noscript>
+    <p class="noscript">TweetToaster 需要启用 JavaScript。Please enable JavaScript to use TweetToaster.</p>
+  </noscript>
 </body>
 </html>

@@ -99,12 +99,16 @@ test("browser editor and bot renderer share the working export surface", { timeo
     assert.ok(persistedOptions.some((label) => label.includes("兔田佩克拉")));
     assert.equal(await page.locator("#template-input").inputValue(), "<div style=\"font-size:29px\">持久模板 {T}</div>");
 
-    await page.locator("#logo-select").selectOption("builtin:matsuri");
-    await page.getByLabel("X 主页、@用户名或推文链接").fill("minatoaqua");
-    await page.getByRole("button", { name: "查询" }).click();
+    // Reloading returns to the same posts with the translations and the
+    // extra selection made before, without the user querying again.
     const restoredTranslation = page.getByPlaceholder("输入翻译（留空则只显示原文）").first();
     await restoredTranslation.waitFor();
-    await restoredTranslation.fill("虽然麻烦不断，直播还是开始了！");
+    assert.equal(await page.locator("#tweet-url").inputValue(), "https://x.com/minatoaqua/status/1383771374183878658");
+    assert.equal(await restoredTranslation.inputValue(), "虽然麻烦不断，直播还是开始了！");
+    assert.equal(await page.getByPlaceholder("输入翻译（留空则只显示原文）").nth(1).inputValue(), "回复也可以单独翻译。");
+    assert.equal(await page.getByLabel("包含 @fan 的第 2 条推文").isChecked(), true);
+    assert.match(await page.locator("#status").textContent(), /已恢复 2 条/);
+    await page.locator("#logo-select").selectOption("builtin:matsuri");
     const templatedTranslation = page.locator("#capture .template-translation-text").first();
     await page.locator("#font-size-select").selectOption("30");
     assert.equal(await templatedTranslation.evaluate((node) => getComputedStyle(node).fontSize), "30px");

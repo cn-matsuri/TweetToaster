@@ -1,5 +1,7 @@
 .git
 .gitignore
+.github
+.claude
 node_modules
 Matsuri_translation/frontend/cache
 test

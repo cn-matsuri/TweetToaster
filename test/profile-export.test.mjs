@@ -112,15 +112,19 @@ test("recovered profile exports the exact browser preview after the upstream cha
     assert.equal(rendered.timeZone, "Asia/Shanghai");
     assert.equal(upstreamRequests, 3, "downloading must not fetch the moving timeline again");
 
+    // The query has expired and the upstream is now failing. The editor reads
+    // the posts again exactly once, says why no image was made, and keeps
+    // every translation and the selection in place for a later retry.
     elapsed = 1000;
     await page.locator("#download-button").click();
     await page.locator("#export-status.error").waitFor({ state: "visible" });
-    assert.match(await page.locator("#export-status").innerText(), /过期/);
+    assert.match(await page.locator("#export-status").innerText(), /过期.*译文已保留/);
     await page.waitForFunction(() => !document.querySelector("#download-button").disabled);
     await page.locator("#show-preview-button").click();
     assert.equal(await translations.nth(0).inputValue(), "第一条不能在下载时消失");
     assert.equal(await translations.nth(1).inputValue(), "第二条翻译也要完整保留");
-    assert.equal(upstreamRequests, 3);
+    assert.deepEqual(await page.locator("#capture .tweet-card").evaluateAll((cards) => cards.map((card) => card.dataset.tweetId)), previewIds);
+    assert.equal(upstreamRequests, 4, "an expired query is re-read once, never in a loop");
     assert.deepEqual(pageErrors, []);
   } finally {
     // This test owns the process. Reap it even when a local Chromium hangs, so

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { access, mkdir, readdir, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "playwright-core";
@@ -24,23 +25,37 @@ function rendererError(message, code, status = 503) {
   return Object.assign(new Error(message), { code, status });
 }
 
+// Failures the page itself reports (a missing selection, an image that is too
+// tall) are final. Restarting Chromium to try again would only waste a slot.
+function finalError(message, code, status = 422) {
+  return Object.assign(rendererError(message, code, status), { retryable: false });
+}
+
 export class BotRenderer {
   #pending = [];
   #active = null;
   #starting = null;
   #resource = null;
   #closed = false;
+  #prunedAt = -Infinity;
 
-  constructor({ origin, cacheDir, executablePath = process.env.CHROMIUM_PATH, maxPending = 50, timeoutMs = 45000 } = {}) {
+  constructor({
+    origin, cacheDir, executablePath = process.env.CHROMIUM_PATH, maxPending = 50, timeoutMs = 45000,
+    // CSS pixels of the 640px card; the PNG is twice as tall. One bitmap of
+    // this size is about 200 MB inside Chromium, so it is a memory bound too.
+    maxHeight = 20000
+  } = {}) {
     if (!Number.isSafeInteger(maxPending) || maxPending < 0) throw new TypeError("maxPending must be a non-negative safe integer");
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2147483647) {
       throw new TypeError("timeoutMs must be a positive 32-bit integer");
     }
+    if (!Number.isSafeInteger(maxHeight) || maxHeight < 360) throw new TypeError("maxHeight must be an integer of at least 360");
     this.origin = origin;
     this.cacheDir = cacheDir;
     this.executablePath = executablePath;
     this.maxPending = maxPending;
     this.timeoutMs = timeoutMs;
+    this.maxHeight = maxHeight;
     this.browser = null;
     this.browserServer = null;
   }
@@ -76,7 +91,9 @@ export class BotRenderer {
       headless: true,
       executablePath,
       timeout: 10000,
-      args: ["--no-sandbox", "--disable-dev-shm-usage"]
+      // Software compositing on every host. With a GPU, a capture taller than
+      // its maximum texture (16384px) silently wraps around to the top.
+      args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
     });
     const resource = { server, browser: null, disposal: null };
     this.#resource = resource;
@@ -192,6 +209,7 @@ export class BotRenderer {
       return await this.#render(entry);
     } catch (firstError) {
       this.#checkDeadline(entry);
+      if (firstError?.retryable === false) throw firstError;
       if (entry.output) await unlink(entry.output).catch(() => {});
       entry.output = null;
       await this.#terminate();
@@ -213,19 +231,51 @@ export class BotRenderer {
     this.#checkDeadline(entry);
     await this.#pruneCache(signal);
     this.#checkDeadline(entry);
-    const page = await this.browser.newPage({ viewport: { width: 720, height: 2000 }, deviceScaleFactor: 2 });
+    const page = await this.browser.newPage({
+      viewport: { width: 720, height: 2000 }, deviceScaleFactor: 2, serviceWorkers: "block"
+    });
     try {
       this.#checkDeadline(entry);
-      await page.goto(`${this.origin}/?render=1`, { waitUntil: "networkidle", timeout: 30000 });
+      // The page only ever needs this server. The CSP already says so; this
+      // makes it a property of the browser rather than of the document.
+      const allowed = `${this.origin}/`;
+      await page.route("**/*", (route) => {
+        const url = route.request().url();
+        const action = url.startsWith(allowed) || url.startsWith("data:") || url.startsWith("blob:")
+          ? route.continue()
+          : route.abort("blockedbyclient");
+        return action.catch(() => {}); // The page may already be gone.
+      });
       this.#checkDeadline(entry);
-      await page.evaluate((data) => window.TweetToaster.renderForBot(data), entry.payload);
+      // Scripts are deferred, so "load" means the renderer entry point exists.
+      await page.goto(`${this.origin}/?render=1`, { waitUntil: "load", timeout: 30000 });
       this.#checkDeadline(entry);
+      const failure = await page.evaluate(async (data) => {
+        // A page that did not load has no entry point: that throws out of
+        // here and is retried. What the entry point itself reports is final.
+        const { renderForBot } = window.TweetToaster;
+        try {
+          await renderForBot(data);
+          return null;
+        } catch (error) {
+          return { message: String(error?.message || error), code: typeof error?.code === "string" ? error.code : null };
+        }
+      }, entry.payload);
+      this.#checkDeadline(entry);
+      if (failure) throw finalError(failure.message, failure.code || "RENDER_FAILED");
       await page.waitForFunction(() => window.__tweetToasterReady === true, null, { timeout: 30000 });
       this.#checkDeadline(entry);
-      const filename = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const capture = page.locator("#capture");
+      const height = await capture.evaluate((node) => node.getBoundingClientRect().height);
+      this.#checkDeadline(entry);
+      if (height > this.maxHeight) {
+        throw finalError(`图片过长（约 ${Math.round(height * 2)} 像素高），请减少选中的推文或缩短翻译后重试`, "IMAGE_TOO_TALL");
+      }
+      // Unguessable: the PNG may show a translation that is not public yet.
+      const filename = `${Date.now()}-${randomBytes(8).toString("hex")}`;
       const output = path.join(this.cacheDir, `${filename}.png`);
       entry.output = output;
-      await page.locator("#capture").screenshot({ path: output, type: "png", animations: "disabled" });
+      await capture.screenshot({ path: output, type: "png", animations: "disabled" });
       this.#checkDeadline(entry);
       return filename;
     } finally {
@@ -233,15 +283,18 @@ export class BotRenderer {
     }
   }
 
-  async #pruneCache(signal, { maxAgeMs = 24 * 60 * 60 * 1000, maxFiles = 500 } = {}) {
+  async #pruneCache(signal, { maxAgeMs = 24 * 60 * 60 * 1000, maxFiles = 500, everyMs = 60 * 1000 } = {}) {
+    // At most a few dozen renders fit in a minute; scanning once is enough.
+    if (performance.now() - this.#prunedAt < everyMs) return;
+    this.#prunedAt = performance.now();
     const now = Date.now();
     const entries = [];
     for (const name of await readdir(this.cacheDir)) {
       signal.throwIfAborted();
-      if (!/^\d{13}-[a-z0-9]{6}\.png$/.test(name)) continue;
+      if (!/^\d{13}-[a-z0-9]{6,32}\.png$/.test(name)) continue;
       const filePath = path.join(this.cacheDir, name);
-      const info = await stat(filePath);
-      entries.push({ filePath, mtimeMs: info.mtimeMs });
+      const info = await stat(filePath).catch(() => null);
+      if (info) entries.push({ filePath, mtimeMs: info.mtimeMs });
     }
     entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
     await Promise.all(entries
