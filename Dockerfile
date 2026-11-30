@@ -13,7 +13,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && corepack enable
 
-# The exact pnpm release is pinned (with its hash) in package.json.
+# Corepack fetches pnpm during the build; never wait for a confirmation.
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 
 WORKDIR /app
