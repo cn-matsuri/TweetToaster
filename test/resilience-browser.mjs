@@ -200,6 +200,10 @@ export async function resilienceBrowserSuite(t, browserType) {
         }));
         assert.match(limited, /过于频繁/);
         assert.match(await failQuery((route) => route.fulfill({ status: 429, contentType: "text/plain", body: "error code: 1015" })), /过于频繁/);
+        // A reverse proxy refusing a large logo answers with its own HTML page.
+        assert.match(await failQuery((route) => route.fulfill({
+          status: 413, contentType: "text/html", body: "<html><h1>413 Request Entity Too Large</h1></html>"
+        })), /内容过大.*更小的 Logo/);
         assert.equal(await page.locator("#query-button").isEnabled(), true);
 
         await query(page);

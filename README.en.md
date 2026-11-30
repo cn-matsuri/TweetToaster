@@ -72,6 +72,7 @@ TweetToaster ships with the protections a public instance needs: per-visitor rat
 1. **The reverse proxy must forward the visitor's address.** Cloudflare sends `CF-Connecting-IP` automatically. For Nginx, add
    `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` and `proxy_set_header Host $host;`.
    These headers are believed only when they arrive from a local proxy (loopback, a private network, the Docker bridge), so a client connecting directly cannot forge them.
+   Nginx accepts request bodies of only 1 MB by default and refuses a larger custom logo (413) before it reaches the application; set `client_max_body_size 40m;` to allow large logos.
    If the proxy does not forward the address, the log says so once; the global limits still apply, but the per-visitor ones cannot.
 2. **Do not leave the origin reachable around the proxy.** Bind the port to `127.0.0.1` as above, or allow only Cloudflare's address ranges through the firewall.
 3. **Update the image regularly.** Chromium is installed from Debian's security archive when the image is built, and `latest` is rebuilt from scratch every Monday.

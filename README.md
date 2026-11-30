@@ -78,6 +78,7 @@ curl http://127.0.0.1:8082/api/health
 1. **反向代理必须传递访客地址。** Cloudflare 会自动带上 `CF-Connecting-IP`；Nginx 需要加上
    `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 和 `proxy_set_header Host $host;`。
    只有来自本机或内网的代理（回环、Docker 网桥等）传来的这些头才会被信任，直连公网的客户端无法伪造。
+   Nginx 默认只接受 1 MB 的请求体，较大的自定义 Logo 会在到达程序之前被它拒绝（413）；需要支持大 Logo 时请设置 `client_max_body_size 40m;`。
    如果代理没有传递访客地址，日志会给出一次提示，此时只有全局上限生效，按访客的限流不会生效。
 2. **不要让源站绕过代理被直接访问。** 端口只绑定 `127.0.0.1`（见上），或在防火墙里只放行 Cloudflare 的地址段。
 3. **定期更新镜像。** Chromium 在构建镜像时从 Debian 安全源安装，`latest` 每周一会从零重建一次。

@@ -259,9 +259,11 @@
     }
     if (!response.ok) {
       if (payload?.error) throw apiError(payload.error);
-      throw response.status === 429
-        ? localError("error.RATE_LIMITED", {}, "RATE_LIMITED")
-        : localError("error.badResponse", { status: response.status }, "BAD_RESPONSE");
+      // Limits enforced by a proxy in front of the service arrive without our
+      // JSON: its rate limit, or its cap on upload size (1 MB by default in Nginx).
+      if (response.status === 429) throw localError("error.RATE_LIMITED", {}, "RATE_LIMITED");
+      if (response.status === 413) throw localError("error.PAYLOAD_TOO_LARGE", {}, "PAYLOAD_TOO_LARGE");
+      throw localError("error.badResponse", { status: response.status }, "BAD_RESPONSE");
     }
     if (payload === null || typeof payload !== "object") throw localError("error.badResponse", { status: response.status }, "BAD_RESPONSE");
     return payload;

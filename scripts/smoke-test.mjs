@@ -4,6 +4,7 @@
 //   node scripts/smoke-test.mjs http://127.0.0.1:8082
 import assert from "node:assert/strict";
 import net from "node:net";
+import tls from "node:tls";
 
 const origin = (process.argv[2] || "http://127.0.0.1:8082").replace(/\/+$/, "");
 const tweet = process.env.SMOKE_TWEET || "https://x.com/minatoaqua/status/1383771374183878658";
@@ -60,11 +61,12 @@ if (!(major > 2 || (major === 2 && minor >= 1))) {
   console.log(`smoke test passed (malformed-request check skipped: version ${health.version} predates the fix)`);
   process.exit(0);
 }
-const { hostname, port } = new URL(origin);
+const { hostname, port, protocol } = new URL(origin);
 const statusLine = await new Promise((resolve) => {
-  const socket = net.connect(Number(port) || 80, hostname, () => {
-    socket.write(`GET //[/ HTTP/1.1\r\nHost: ${hostname}\r\nConnection: close\r\n\r\n`);
-  });
+  const send = () => socket.write(`GET //[/ HTTP/1.1\r\nHost: ${hostname}\r\nConnection: close\r\n\r\n`);
+  const socket = protocol === "https:"
+    ? tls.connect({ host: hostname, port: Number(port) || 443, servername: hostname, ALPNProtocols: ["http/1.1"] }, send)
+    : net.connect(Number(port) || 80, hostname, send);
   let data = "";
   socket.on("data", (chunk) => { data += chunk; });
   socket.on("close", () => resolve(data.split("\r\n")[0]));
