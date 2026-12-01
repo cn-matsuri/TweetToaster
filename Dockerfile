@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim
+FROM node:25-bookworm-slim
 
 # Chromium is installed from Debian's security archive when the image is
 # built, so an image is only as patched as it is recent. The publish workflow
