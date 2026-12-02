@@ -14,10 +14,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  versions:
     runs-on: ubuntu-latest
-    # Keep this tag equal to the playwright-core version in package.json.
-    container: mcr.microsoft.com/playwright:v1.62.0-noble
+    timeout-minutes: 5
+    outputs:
+      playwright: ${{ steps.playwright.outputs.version }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the playwright-core version
+        id: playwright
+        run: |
+          version="$(jq -er '.dependencies["playwright-core"]' package.json)"
+          # A range such as ^1.2.3 would not name one browser image.
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=package.json::playwright-core must be pinned to one exact version, such as 1.2.3"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: versions
+    runs-on: ubuntu-latest
+    # playwright-core only drives the browser builds of its own release, and
+    # they ship in the image of the same version: read it, never repeat it.
+    container: mcr.microsoft.com/playwright:v${{ needs.versions.outputs.playwright }}-noble
     timeout-minutes: 15
 
     steps:
