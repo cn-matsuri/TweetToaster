@@ -10,15 +10,14 @@ updates:
         patterns:
           - "*"
 
-  # The Node.js base image of the published container.
-  - package-ecosystem: docker
-    directory: /
-    schedule:
-      interval: monthly
-
-  # playwright-core is the only dependency. Its version must equal the
-  # mcr.microsoft.com/playwright tag in both workflows: bump them together.
+  # playwright-core is the only dependency. Both workflows read its version
+  # from package.json to pick the matching browser image, so an update here
+  # needs no companion edit.
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: monthly
+
+  # The Node.js base image is left out on purpose. Its tag names a release
+  # line, which the weekly rebuild keeps patched; changing lines is a decision
+  # with work attached (see the Dockerfile), not a routine bump.

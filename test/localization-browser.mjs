@@ -257,14 +257,20 @@ export async function localizationBrowserSuite(t, browserType) {
         const duration = await page.locator("#language-switch").evaluate((group) => getComputedStyle(group, "::before").transitionDuration);
         assert.ok(Number.parseFloat(duration) > 0, "this case must exercise the real transition, not reduced-motion CSS");
         const waitForThumb = async () => {
-          // Let style changes start their transition before checking its end.
-          await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-          await page.waitForFunction(() => {
-            const group = document.querySelector("#language-switch");
-            const thumb = getComputedStyle(group, "::before");
-            const matrix = new DOMMatrix(thumb.transform === "none" ? undefined : thumb.transform);
-            const left = group.getBoundingClientRect().left + Number.parseFloat(getComputedStyle(group).borderLeftWidth) + Number.parseFloat(thumb.left) + matrix.m41;
-            return Math.abs(left - group.querySelector("[aria-checked='true']").getBoundingClientRect().left) < 0.25;
+          // Wait for the transitions themselves, not for a sampled position:
+          // with the WebKit of Playwright 1.65 such a poll returned while the
+          // thumb was still in flight. getAnimations() applies pending style
+          // changes first, so a transition that is due has started.
+          await page.locator("#language-switch").evaluate(async (group) => {
+            for (;;) {
+              const running = group.getAnimations({ subtree: true });
+              if (!running.length) return;
+              // A transition replaced by the next switch rejects; look again.
+              await Promise.race([
+                Promise.allSettled(running.map((animation) => animation.finished)),
+                new Promise((resolve, reject) => setTimeout(() => reject(new Error("the language switch is still animating after 5 s")), 5000))
+              ]);
+            }
           });
           await assertLanguageSwitchGeometry(page);
         };

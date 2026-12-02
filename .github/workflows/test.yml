@@ -14,10 +14,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  versions:
     runs-on: ubuntu-latest
-    # Keep this tag equal to the playwright-core version in package.json.
-    container: mcr.microsoft.com/playwright:v1.62.0-noble
+    timeout-minutes: 5
+    outputs:
+      node: ${{ steps.node.outputs.line }}
+      playwright: ${{ steps.playwright.outputs.version }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the playwright-core version
+        id: playwright
+        run: |
+          version="$(jq -er '.dependencies["playwright-core"]' package.json)"
+          # A range such as ^1.2.3 would not name one browser image.
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=package.json::playwright-core must be pinned to one exact version, such as 1.2.3"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Read the Node.js line of the published image
+        id: node
+        run: |
+          line="$(sed -nE 's/^FROM node:([0-9]+)-.*/\1/p' Dockerfile)"
+          if [[ ! "$line" =~ ^[0-9]+$ ]]; then
+            echo "::error file=Dockerfile::expected exactly one base image of the form node:<major>-<variant>"
+            exit 1
+          fi
+          echo "line=$line" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: versions
+    runs-on: ubuntu-latest
+    # playwright-core only drives the browser builds of its own release, and
+    # they ship in the image of the same version: read it, never repeat it.
+    container: mcr.microsoft.com/playwright:v${{ needs.versions.outputs.playwright }}-noble
     timeout-minutes: 15
 
     steps:
@@ -25,6 +61,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # The Playwright image brings its own Node.js, and that changes with its
+      # releases. Test on the line the published image runs.
+      - name: Use the Node.js line of the published image
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ needs.versions.outputs.node }}
+          package-manager-cache: false
 
       - name: Enable pnpm
         run: corepack enable
