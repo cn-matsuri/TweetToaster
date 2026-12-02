@@ -1,3 +1,6 @@
+# Node.js 24 is an LTS line with security releases until 2028-04-30. The
+# images of later lines no longer include corepack, which this file and both
+# workflows use to get pnpm: moving up means installing pnpm another way.
 FROM node:24-bookworm-slim
 
 # Chromium is installed from Debian's security archive when the image is
