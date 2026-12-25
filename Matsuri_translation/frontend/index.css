@@ -549,9 +549,11 @@ body.render-mode { background: #f4f5f7; }
   .style-pane footer, .has-tweets .style-pane footer { display: block; margin-top: auto; padding-top: 24px; }
 }
 
-/* Small laptops: a little less air, so that the picture keeps its full size. */
+/* Small laptops: a little less air, so that the picture keeps its full size
+   even where scrollbars take up room. At 99% its text would look blurred. */
 @media (min-width: 1200px) and (max-width: 1365.98px) {
   :root { --pad: 12px; }
+  .preview-scroll { padding-left: 16px; padding-right: 16px; }
   .action-bar .primary-button, .action-bar .secondary-button { padding: 0 10px; }
 }
 
