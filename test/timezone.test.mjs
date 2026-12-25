@@ -60,7 +60,7 @@ test("downloaded PNG preserves the preview timezone across UTC, date boundaries 
       await page.goto(origin, { waitUntil: "networkidle" });
       await page.getByLabel("X 主页、@用户名或推文链接").fill("minatoaqua");
       await page.getByRole("button", { name: "查询", exact: true }).click();
-      await page.getByLabel("包含 @fan 的第 2 条推文").check();
+      await page.getByLabel("选中第 2 条推文（@fan）").check();
       const previewDates = await page.locator("#capture .tweet-meta").allTextContents();
       assert.deepEqual(previewDates, expectedDates, `${timeZone}: preview timestamps`);
       await page.evaluate(() => {

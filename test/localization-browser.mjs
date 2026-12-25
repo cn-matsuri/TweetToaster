@@ -29,7 +29,9 @@ async function language(page, value) {
 
 const currentLanguage = (page) => page.locator("#language-switch [aria-checked='true']").getAttribute("data-language");
 
-async function assertLanguageSwitchGeometry(page) {
+// With a mouse the switch is as compact as everything else in the header; on
+// touch screens each half stays a full 44px target.
+async function assertLanguageSwitchGeometry(page, { compact = false } = {}) {
   const geometry = await page.locator("#language-switch").evaluate((group) => {
     const number = (value) => Number.parseFloat(value) || 0;
     const bounds = group.getBoundingClientRect();
@@ -76,11 +78,11 @@ async function assertLanguageSwitchGeometry(page) {
   for (const dimension of ["x", "y", "width", "height"]) near(geometry.thumb[dimension], selected[dimension], `thumb ${dimension} must match the selected button`);
   near(geometry.buttons[0].width, geometry.buttons[1].width, "language tracks must have equal width");
   near(geometry.buttons[1].x - geometry.buttons[0].x - geometry.buttons[0].width, 2, "language tracks must keep their gap");
-  for (const inset of ["outerInset", "topInset", "bottomInset"]) near(geometry[inset], 5, `${inset} must remain symmetric in both selected states`);
+  for (const inset of ["outerInset", "topInset", "bottomInset"]) near(geometry[inset], compact ? 3 : 5, `${inset} must remain symmetric in both selected states`);
   assert.ok(geometry.brandGap >= 7.5, `the brand and language switch must not collide: ${geometry.brandGap}px`);
   near(geometry.logoWidth, geometry.logoHeight, "the brand logo must not be squeezed to make the switch fit");
   for (const button of geometry.buttons) {
-    assert.ok(button.width >= 44 && button.height >= 44, `language touch target must be at least 44px: ${JSON.stringify(button)}`);
+    assert.ok(button.width >= 44 && button.height >= (compact ? 24 : 44), `each language must be an adequate target: ${JSON.stringify(button)}`);
     assert.ok(button.leftTextSpace >= 10 && button.rightTextSpace >= 10, `language labels need breathing room: ${JSON.stringify(button)}`);
     near(button.leftTextSpace, button.rightTextSpace, "language text must remain centered in its track");
   }
@@ -105,7 +107,7 @@ async function assertLibraryGeometry(page, width) {
     assert.ok(control.left >= layout.left && control.right <= layout.right + 1, `${control.label} must stay inside the library`);
     assert.ok(control.scrollWidth <= control.clientWidth + 1, `${control.label} must not clip its label`);
   }
-  assert.ok(layout.controls.find((control) => control.label === "asset-search").height >= 44, "the mobile library search field must not collapse in its flex column");
+  assert.ok(layout.controls.find((control) => control.label === "asset-search").height >= (width >= 1200 ? 32 : 44), "the mobile library search field must not collapse in its flex column");
 }
 
 async function assertFontSelectGeometry(page) {
@@ -187,7 +189,7 @@ export async function localizationBrowserSuite(t, browserType) {
               assert.ok(box && box.x >= 0 && box.x + box.width <= width + 1 && box.y >= 0 && box.y + box.height < 780,
                 `${selector} must be visible above the fold at ${width}px: ${JSON.stringify(box)}`);
             }
-            await assertLanguageSwitchGeometry(page);
+            await assertLanguageSwitchGeometry(page, { compact: width === 1280 });
             await assertFontSelectGeometry(page);
             await noHorizontalOverflow(page);
             if (process.env.TWEETTOASTER_TEST_SCREENSHOTS && (width === 320 || width === 1280)) {
@@ -208,7 +210,7 @@ export async function localizationBrowserSuite(t, browserType) {
           }));
           assert.equal(focus.visible, true, "keyboard switching must retain a visible focus ring");
           assert.equal(focus.outlineWidth, "2px");
-          assert.equal(focus.outlineOffset, "2px", "focus ring must fit inside the switch's padded rim");
+          assert.equal(focus.outlineOffset, width === 1280 ? "1px" : "2px", "focus ring must fit inside the switch's padded rim");
           assert.equal(focus.transition, "0s", "reduced-motion users must not get a sliding thumb");
           if (width === 390) {
             // Equal tracks must also follow the wider label when text is enlarged.

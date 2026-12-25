@@ -160,7 +160,7 @@ test("mobile homepage, editing and real PNG export remain usable across viewport
             visualHeight: visualViewport.height
           }));
           assert.deepEqual(viewport, { layoutWidth: width, layoutHeight: 780, visualWidth: width, visualHeight: 780 }, "long content must not auto-expand the mobile layout viewport");
-          await page.getByPlaceholder("输入翻译（留空则只显示原文）").first().fill("长回复列表中的目标推文翻译。");
+          await page.getByPlaceholder("输入译文（留空则只显示原文）").first().fill("长回复列表中的目标推文翻译。");
           await page.locator("#font-size-select").scrollIntoViewIfNeeded();
           await page.locator("#font-size-select").selectOption("30");
           assert.ok(await page.evaluate(() => window.scrollY > 2000), "the appearance controls must be reached through the long editor");
@@ -187,7 +187,7 @@ test("mobile homepage, editing and real PNG export remain usable across viewport
           await assertFittedPreview(page);
           await page.locator("#show-preview-button").click();
           assert.equal(await page.locator("body").getAttribute("data-view"), "edit");
-          assert.equal(await page.getByPlaceholder("输入翻译（留空则只显示原文）").first().inputValue(), "长回复列表中的目标推文翻译。");
+          assert.equal(await page.getByPlaceholder("输入译文（留空则只显示原文）").first().inputValue(), "长回复列表中的目标推文翻译。");
           await page.locator("#show-preview-button").click();
           assert.equal(await page.locator("body").getAttribute("data-view"), "preview");
         } finally {
@@ -205,9 +205,9 @@ test("mobile homepage, editing and real PNG export remain usable across viewport
         assert.equal(await page.locator("body").getAttribute("data-view"), "edit");
         assert.equal(await page.locator("#preview-view-button").isDisabled(), false);
         const translation = "翻译内容需要一直保留。\n".repeat(20).trim();
-        const fields = page.getByPlaceholder("输入翻译（留空则只显示原文）");
+        const fields = page.getByPlaceholder("输入译文（留空则只显示原文）");
         await fields.first().fill(translation);
-        await page.getByLabel("包含 @fan 的第 2 条推文").check();
+        await page.getByLabel("选中第 2 条推文（@fan）").check();
         await fields.nth(1).fill("回复也要保留，不受切换页面影响。");
         await page.locator("#logo-select").selectOption("none");
         await page.locator("#font-size-select").selectOption("30");
@@ -230,7 +230,7 @@ test("mobile homepage, editing and real PNG export remain usable across viewport
         await page.locator("#edit-view-button").click();
         assert.equal(await fields.first().inputValue(), translation);
         assert.equal(await fields.nth(1).inputValue(), "回复也要保留，不受切换页面影响。");
-        assert.equal(await page.getByLabel("包含 @fan 的第 2 条推文").isChecked(), true);
+        assert.equal(await page.getByLabel("选中第 2 条推文（@fan）").isChecked(), true);
         await fields.first().fill("短一点也不能留下长图的空白。");
         await page.locator("#preview-view-button").click();
         await assertFittedPreview(page);
@@ -290,7 +290,7 @@ test("mobile homepage, editing and real PNG export remain usable across viewport
         await page.locator("#tweet-url").fill("failure");
         await page.locator("#query-button").click();
         await page.locator("#status.error").waitFor({ state: "visible" });
-        assert.match(await page.locator("#status").innerText(), /数据源暂时不可用/);
+        assert.match(await page.locator("#status").innerText(), /暂时查询不到推文/);
         assert.equal(await page.locator("#query-button").isEnabled(), true);
         assert.equal(await page.locator("#preview-view-button").isDisabled(), true);
         await page.locator("#tweet-url").fill("@minatoaqua");
@@ -362,7 +362,7 @@ test("mobile homepage, editing and real PNG export remain usable across viewport
         assert.equal(await page.locator("#query-button").isEnabled(), true);
         assert.equal(await page.locator("#translation-panel").isVisible(), false);
         assert.equal(await page.locator("#preview-view-button").isDisabled(), true);
-        assert.equal(await page.locator("#status").isVisible(), false);
+        assert.match(await page.locator("#status").innerText(), /^已清空。\s*撤销$/, "only the way back is offered, nothing from the cancelled query");
 
         await page.locator("#tweet-url").fill("@minatoaqua");
         await page.locator("#query-button").click();

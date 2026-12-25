@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#f7f8fa">
+  <meta name="theme-color" content="#ffffff">
   <meta name="description" content="TweetToaster 烤推机：为 X / Twitter 推文配上翻译并导出长图。Add translations to X posts and export them as images.">
   <!-- iOS would otherwise turn numbers in posts into phone links the export never shows. -->
   <meta name="format-detection" content="telephone=no, date=no, address=no, email=no">
@@ -18,7 +18,7 @@
 <body data-view="edit">
   <header class="app-header">
     <div class="brand">
-      <img class="brand-mark" src="img/brand-logo.png" alt="TweetToaster">
+      <img class="brand-mark" src="img/brand-logo.png" alt="">
       <h1>TweetToaster</h1>
     </div>
     <div id="language-switch" class="language-switch" role="radiogroup" aria-label="Language / 语言" data-language="zh">
@@ -30,6 +30,8 @@
     <button id="edit-view-button" type="button" role="tab" aria-controls="editor-view" aria-selected="true" data-i18n="nav.edit">编辑内容</button>
     <button id="preview-view-button" type="button" role="tab" aria-controls="preview-pane" aria-selected="false" tabindex="-1" disabled data-i18n="nav.preview">预览图片</button>
   </nav>
+  <!-- Desktop reads left to right: what goes in, how it looks, how it is styled
+       and saved. Phones stack the same panes behind the two tabs above. -->
   <main class="app-shell">
     <section class="settings-pane" id="editor-view" aria-label="编辑内容" data-i18n-attr="aria-label:nav.edit">
       <div class="settings-scroll">
@@ -40,87 +42,57 @@
               placeholder="@用户名或 x.com 链接" data-i18n-attr="placeholder:query.placeholder" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>
             <button class="primary-button" id="query-button" type="submit" data-i18n="query.button">查询</button>
           </div>
-          <p class="field-help" data-i18n="query.help">主页仅显示本人近期推文；链接可省略 https://。</p>
+          <p class="field-help" data-i18n="query.help">主页仅显示本人近期推文。</p>
         </form>
 
-        <div id="status" class="status" hidden role="status" aria-live="polite"></div>
+        <!-- One message at a time. api3.js moves it to the area it is about. -->
+        <div class="status-slot" id="query-status">
+          <div id="status" class="status" hidden role="status" aria-live="polite"></div>
+        </div>
 
         <section class="panel" id="translation-panel" hidden>
-          <div class="panel-heading">
-            <div>
-              <h2 data-i18n="editor.title">推文与翻译</h2>
-              <p data-i18n="editor.help">勾选要出图的推文或回复；翻译可留空。</p>
+          <div class="list-bar">
+            <div class="panel-heading">
+              <div>
+                <h2 data-i18n="editor.title">推文与译文</h2>
+                <p data-i18n="editor.help">勾选要出图的推文或回复；译文可留空。</p>
+              </div>
+              <span class="count-badge" id="tweet-count" role="status"></span>
             </div>
-            <span class="count-badge" id="tweet-count"></span>
-          </div>
-          <div class="selection-actions" aria-label="批量选择" data-i18n-attr="aria-label:editor.selection">
-            <button class="mini-button" id="recommended-selection" type="button">仅目标</button>
-            <button class="mini-button" id="select-all" type="button" data-i18n="editor.all">全选</button>
-            <button class="mini-button" id="select-none" type="button" data-i18n="editor.none">清空</button>
+            <div class="selection-actions" role="group" aria-label="批量选择" data-i18n-attr="aria-label:editor.selection">
+              <button class="mini-button" id="recommended-selection" type="button">仅本条</button>
+              <button class="mini-button" id="select-all" type="button" aria-label="全选" data-i18n="editor.all" data-i18n-attr="aria-label:editor.allLabel">全选</button>
+              <button class="mini-button" id="select-none" type="button" aria-label="全不选" data-i18n="editor.none" data-i18n-attr="aria-label:editor.noneLabel">全不选</button>
+            </div>
           </div>
           <div id="translation-list" class="translation-list"></div>
         </section>
-
-        <section class="panel" id="style-panel">
-          <div class="panel-heading">
-            <div>
-              <h2 data-i18n="style.title">落款与模板</h2>
-            </div>
-          </div>
-          <div class="field-grid">
-            <label>
-              <span data-i18n="style.template">常用模板 / Logo</span>
-              <select id="logo-select">
-                <option data-i18n="assets.loading">正在读取模板库…</option>
-              </select>
-            </label>
-            <label>
-              <span data-i18n="style.fontSize">翻译字号</span>
-              <select id="font-size-select">
-                <option value="26" data-i18n="style.standard">标准</option>
-                <option value="23" data-i18n="style.compact">紧凑</option>
-                <option value="30" data-i18n="style.large">醒目</option>
-              </select>
-            </label>
-          </div>
-          <div class="asset-actions">
-            <button class="mini-button" id="manage-assets" type="button" data-i18n="assets.manage">管理常用与上传…</button>
-            <span id="active-asset-note">保存在此浏览器</span>
-          </div>
-          <label class="check-row">
-            <input id="show-counts" type="checkbox" checked>
-            <span data-i18n="style.showCounts">显示回复、转发和点赞数</span>
-          </label>
-          <details class="template-details">
-            <summary data-i18n="template.advanced">高级 HTML 模板</summary>
-            <p><code>{T}</code><span data-i18n="template.help"> 为翻译内容；脚本等不安全内容会被移除。</span></p>
-            <textarea id="template-input" rows="7" spellcheck="false"
-              placeholder="<div class=&quot;my-template&quot;>{T}</div>"></textarea>
-            <div class="template-save-row">
-              <input id="template-name" type="text" maxlength="60" placeholder="模板名称" data-i18n-attr="placeholder:template.name">
-              <button class="mini-button" id="save-template" type="button" data-i18n="template.save">保存到我的模板</button>
-              <button class="mini-button" id="clear-template" type="button" data-i18n="template.disable">停用自定义 HTML</button>
-            </div>
-            <p data-i18n="template.privacy">草稿和模板仅保存在此浏览器。</p>
-          </details>
-        </section>
-
-        <footer data-i18n="footer.privacy">
-          数据仅用于出图，PNG 缓存自动清理；译文草稿只保存在此浏览器。
-        </footer>
       </div>
     </section>
+
     <section class="preview-pane" id="preview-pane" aria-label="图片预览" data-i18n-attr="aria-label:preview.title">
       <div class="preview-toolbar">
         <div>
           <strong data-i18n="preview.title">图片预览</strong>
           <span id="preview-hint">暂无推文</span>
         </div>
-        <span class="preview-quality">1280px PNG</span>
+        <div class="preview-tools">
+          <span class="preview-quality" id="preview-size">1280px PNG</span>
+          <label class="preview-zoom">
+            <span class="visually-hidden" data-i18n="preview.zoom">预览缩放</span>
+            <select id="preview-zoom">
+              <option value="width" data-i18n="preview.fitWidth">适合宽度</option>
+              <option value="page" data-i18n="preview.fitPage">显示整张</option>
+              <option value="100">100%</option>
+              <option value="75">75%</option>
+              <option value="50">50%</option>
+            </select>
+          </label>
+        </div>
       </div>
       <div class="preview-scroll">
         <div id="capture-frame" class="capture-frame">
-          <div id="capture" class="capture" aria-live="polite">
+          <div id="capture" class="capture">
             <div class="empty-preview">
               <h2 data-i18n="preview.emptyTitle">暂无预览</h2>
               <p data-i18n="preview.emptyHelp">输入用户名或推文链接开始查询。</p>
@@ -129,10 +101,61 @@
         </div>
       </div>
     </section>
+
+    <aside class="style-pane" id="style-pane" aria-label="样式" data-i18n-attr="aria-label:style.title">
+      <h2 class="style-title" data-i18n="style.title">样式</h2>
+      <div class="style-scroll">
+      <section class="panel" id="style-panel">
+        <div class="status-slot" id="style-status"></div>
+        <div class="field-grid">
+          <label>
+            <span data-i18n="style.template">落款</span>
+            <select id="logo-select">
+              <option data-i18n="assets.loading">正在读取落款…</option>
+            </select>
+          </label>
+          <button class="mini-button" id="manage-assets" type="button">
+            <span class="signature-art" id="signature-art" aria-hidden="true"></span>
+            <span class="signature-more" data-i18n="assets.manage">全部落款…</span>
+          </button>
+          <label>
+            <span data-i18n="style.fontSize">译文字号</span>
+            <select id="font-size-select">
+              <option value="26" data-i18n="style.standard">标准</option>
+              <option value="23" data-i18n="style.compact">紧凑</option>
+              <option value="30" data-i18n="style.large">醒目</option>
+            </select>
+          </label>
+        </div>
+        <label class="check-row">
+          <input id="show-counts" type="checkbox" checked>
+          <span data-i18n="style.showCounts">显示回复、转发、喜欢的数量</span>
+        </label>
+        <details class="template-details">
+          <summary data-i18n="template.advanced">高级 HTML 模板</summary>
+          <p><code>{T}</code><span data-i18n="template.help"> 为译文；脚本等不安全内容会被移除。</span></p>
+          <textarea id="template-input" rows="7" spellcheck="false" aria-label="高级 HTML 模板" data-i18n-attr="aria-label:template.advanced"
+            placeholder="<div class=&quot;my-template&quot;>{T}</div>"></textarea>
+          <p class="field-hint" id="template-hint" role="status" data-i18n="template.missingToken" hidden>模板里必须有 {T}，译文才有地方显示。</p>
+          <div class="template-save-row">
+            <input id="template-name" type="text" maxlength="60" placeholder="模板名称" aria-label="模板名称" data-i18n-attr="placeholder:template.name;aria-label:template.name">
+            <button class="mini-button" id="save-template" type="button" data-i18n="template.save">保存到我的落款</button>
+            <button class="mini-button" id="clear-template" type="button" data-i18n="template.disable">停用 HTML 模板</button>
+          </div>
+          <p data-i18n="template.privacy">草稿自动保存在此浏览器。</p>
+        </details>
+      </section>
+      <footer data-i18n="footer.privacy">译文保存在此浏览器，仅在下载时上传用于出图；生成的图片会自动清理。</footer>
+      </div>
+    </aside>
+
     <div class="action-bar" id="action-bar" hidden>
       <div id="export-status" class="status" hidden role="status" aria-live="polite"></div>
-      <div id="export-result" class="status export-result" hidden role="status" aria-live="polite">
-        <span data-i18n="export.done">PNG 已生成</span>
+      <div id="export-result" class="status success export-result" hidden role="status" aria-live="polite">
+        <span class="export-result-text">
+          <span id="export-done">PNG 已生成</span>
+          <span id="export-details"></span>
+        </span>
         <span class="export-result-actions">
           <button class="mini-button" id="share-image" type="button" hidden>分享…</button>
           <a class="mini-button" id="open-image" href="#" target="_blank" rel="noopener" data-i18n="export.open">打开图片</a>
@@ -148,31 +171,34 @@
     <div class="library-shell">
       <header class="library-header">
         <div>
-          <h2 id="asset-library-title" data-i18n="library.title">落款素材库</h2>
-          <p data-i18n="library.help">加入常用后显示在下拉菜单。</p>
+          <h2 id="asset-library-title" data-i18n="library.title">落款</h2>
+          <p data-i18n="library.help">点选即可使用；加入常用的会出现在下拉菜单里。</p>
         </div>
-        <button class="ghost-button" id="close-library" type="button" aria-label="关闭素材库" data-i18n="library.done" data-i18n-attr="aria-label:library.close">完成</button>
+        <button class="ghost-button" id="close-library" type="button" data-i18n="library.done">完成</button>
       </header>
       <div class="library-toolbar">
-        <input id="asset-search" type="search" placeholder="搜索角色、字幕组或模板名称" data-i18n-attr="placeholder:library.search;aria-label:library.search">
+        <input id="asset-search" type="search" placeholder="搜索角色、字幕组或落款名称" data-i18n-attr="placeholder:library.search;aria-label:library.search">
         <button class="secondary-button" id="upload-logo" type="button" data-i18n="library.upload">上传 Logo</button>
         <input id="custom-logo" type="file" accept="image/png,image/jpeg,image/webp" hidden>
       </div>
-      <p class="library-privacy" data-i18n="library.privacy">Logo 原图保存在此浏览器，不限 50 KB、保留原尺寸。下载时临时上传用于出图，不在服务器保存素材副本。</p>
+      <div class="status-slot" id="library-status"></div>
+      <div class="library-body">
+      <p class="library-privacy" data-i18n="library.privacy">Logo 只存在此浏览器，保留原尺寸；仅在下载时临时上传用于出图。</p>
       <section id="my-assets-section" hidden>
         <div class="library-section-title">
-          <h3 data-i18n="library.mine">我的素材</h3>
+          <h3 data-i18n="library.mine">我的落款</h3>
           <span id="my-assets-count"></span>
         </div>
         <div class="asset-grid" id="my-assets-grid"></div>
       </section>
       <section>
         <div class="library-section-title">
-          <h3 data-i18n="library.builtin">内置模板</h3>
+          <h3 data-i18n="library.builtin">内置落款</h3>
           <span id="builtin-assets-count"></span>
         </div>
         <div class="asset-grid" id="builtin-assets-grid"></div>
       </section>
+      </div>
     </div>
   </dialog>
   <noscript>

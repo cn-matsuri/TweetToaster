@@ -62,7 +62,7 @@ test("language detection and storage fallback preserve explicit choices without 
 test("interpolation keeps user text and template tokens literal and errors follow selected language", () => {
   const { api } = catalog();
   const name = '<img src=x onerror="alert(1)"> 中文';
-  assert.equal(api.t("assets.current", { name }), `Current · ${name}`);
+  assert.equal(api.t("assets.useNamed", { name }), `Use “${name}”`);
   assert.match(api.t("template.missingToken"), /\{T\}/);
   assert.match(api.error({ code: "PROVIDER_UNAVAILABLE", message: "中文后端错误" }), /[a-z]/i);
   assert.doesNotMatch(api.error({ code: "PROVIDER_UNAVAILABLE", message: "中文后端错误" }), /[\u4e00-\u9fff]/);

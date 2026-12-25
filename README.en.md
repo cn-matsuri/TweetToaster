@@ -20,7 +20,9 @@ Originally created by 夏色祭工坊 (Natsuiro Matsuri Workshop), with thanks t
 - Query a profile using `7216_2nd`, `@7216_2nd` or `x.com/7216_2nd`, or paste a specific `x.com/.../status/...` or `twitter.com/.../status/...` link. The `https://` prefix is optional. A link pasted inside a sentence, `x.com/i/web/status/...` links, and mirror hosts such as fxtwitter, vxtwitter and fixvx are recognized too.
 - Profile queries show recent posts **authored by that account**, not other authors' posts that the account reposted. Quotes remain inside the author's own post. The first three results are selected by default; you can change the selection.
 - Specific-post queries include available thread context and replies from other users. Select and translate each item independently.
-- On phones, switch between editing and preview. On larger screens, compare them side by side. Long previews fit the screen without changing the exported image's dimensions.
+- On a desktop, work in panes side by side: pick posts and write translations on the left, see the picture in the middle, choose the signature and size and download on the right, with nothing to scroll for. The picture follows the post you are translating, and clicking a post in it leads back to its field.
+- On phones, switch between editing and preview. Previews fit the screen (on a desktop you can also show the whole image or a fixed zoom) without changing the exported image's dimensions.
+- Undo an accidental “Start over” or a deleted logo. On a desktop, ⌘S / Ctrl+S downloads the PNG.
 - Search the bundled [toastTemplates](https://github.com/cn-matsuri/toastTemplates) library, with 49 visible templates. Only your favorites appear in the everyday dropdown.
 - Save favorite templates, your last selection, uploaded logos, advanced HTML drafts and named templates in your browser.
 - Logos retain their original proportions and CSS-pixel dimensions. They shrink only when necessary to fit the 568px content area.
@@ -164,14 +166,14 @@ Maintainers can run `pnpm templates:sync` to regenerate the bundled library from
 
 ## Personal templates and logos
 
-Open the template/logo library, search for a group or template, and add it to your favorites to include it in the dropdown. Uploaded logos and saved HTML templates are also added to your favorites and stored in the browser's IndexedDB.
+“All signatures” opens the whole library. Click a card to use it, or its star to add it to your favorites and so to the dropdown. Uploaded logos and saved HTML templates are also added to your favorites and stored in the browser's IndexedDB.
 
 - Custom logos support PNG, JPEG and WebP. Their original size and aspect ratio are preserved, subject to the card's available width.
 - Locally stored assets have no 50 KB product limit; available storage depends on the browser's quota. There is no server-side personal asset library or account synchronization.
 - During PNG export, the selected logo is temporarily sent to the same TweetToaster server for rendering. It is not retained as a reusable uploaded asset, although it appears in the generated PNG. Temporary logo render data is limited to 32 MB (an image file of about 23 MB; larger files are refused when you upload them), and all requests together are bounded by `REQUEST_MEMORY_MB`.
 - If persistent server-side logo storage is added in the future, it should enforce a separate 50 KB limit; that feature is not present in this version.
 - Advanced HTML templates must contain `{T}`, the translation placeholder. Drafts are saved automatically, and multiple named templates can be saved. Unsafe tags, event handlers and remote resources are removed before rendering, and a template can draw only inside its own block, never over the post above it.
-- Translation drafts are kept per post in the browser's localStorage (up to 300 posts for 30 days) and are never uploaded. Clearing site data removes them.
+- Translation drafts are kept per post in the browser's localStorage (up to 300 posts for 30 days). Only when you download an image are the translations of the selected posts sent along with that request. Clearing site data removes the drafts.
 
 Browser-local preferences and assets belong to that browser profile. Clearing site data removes them; they are not synchronized to another device.
 
@@ -208,6 +210,8 @@ Pull requests run unit tests, browser/export regressions, a production dependenc
 Job lifecycle regressions cover queue capacity, real resource cleanup after timeout, stalled response bodies, recovery from stuck browser rendering, preventing late PNGs after cancellation, and legacy Bot failure polling.
 
 Regressions for public hosting cover malformed requests that must not stop the process, cross-site requests and image hot-linking, rate and concurrency limits, the request memory budget, image proxy status codes and caching, full capture of very tall images and the height limit, templates that cannot cover a post, translations restored after a reload, and automatic recovery from an expired snapshot. The WebKit suite repeats the browser part at iPhone size.
+
+The desktop workspace has its own suite (`test/workspace-browser.mjs`), run in Chromium and in WebKit: the signature, size and download controls stay in reach at every window width, the preview follows the edit, undo, keyboard-only use, and restyling the interface does not reach the exported picture.
 
 Before an image is published, the real image is started once with the container restrictions from `compose.yaml` and renders through the Bot API in its own Chromium (`scripts/smoke-test.mjs`). The same check can be run against any running instance with `pnpm test:smoke http://127.0.0.1:8082`; it loads one real post and generates one image.
 

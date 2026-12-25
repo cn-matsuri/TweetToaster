@@ -34,13 +34,13 @@ test("browser editor and bot renderer share the working export surface", { timeo
     assert.ok(initialOptions.length < 10, "the favorites dropdown must not expose the full catalog");
     assert.ok(initialOptions.some((label) => label.includes("夏色祭工坊")));
 
-    await page.getByRole("button", { name: "管理常用与上传" }).click();
+    await page.getByRole("button", { name: "全部落款" }).click();
     await page.locator("#asset-library").waitFor({ state: "visible" });
     assert.equal(await page.locator("#builtin-assets-grid .asset-card").count(), 49);
-    await page.getByPlaceholder("搜索角色、字幕组或模板名称").fill("兔田");
+    await page.getByPlaceholder("搜索角色、字幕组或落款名称").fill("兔田");
     const pekoraCard = page.locator("#builtin-assets-grid .asset-card").filter({ hasText: "兔田佩克拉" });
-    await pekoraCard.getByRole("button", { name: "加入常用" }).click();
-    await page.getByPlaceholder("搜索角色、字幕组或模板名称").fill("");
+    await pekoraCard.getByRole("button", { name: "常用", exact: true }).click();
+    await page.getByPlaceholder("搜索角色、字幕组或落款名称").fill("");
 
     const originalLogo = await readFile(path.resolve("Matsuri_translation/frontend/img/brand-logo.png"));
     const largeLocalLogo = Buffer.concat([originalLogo, Buffer.alloc(2 * 1024 * 1024, 0)]);
@@ -54,18 +54,19 @@ test("browser editor and bot renderer share the working export surface", { timeo
 
     await page.getByLabel("X 主页、@用户名或推文链接").fill("minatoaqua");
     await page.getByRole("button", { name: "查询" }).click();
-    const translation = page.getByPlaceholder("输入翻译（留空则只显示原文）").first();
+    const translation = page.getByPlaceholder("输入译文（留空则只显示原文）").first();
     await translation.waitFor();
     await translation.fill("虽然麻烦不断，直播还是开始了！");
-    await page.getByLabel("包含 @fan 的第 2 条推文").check();
-    await page.getByPlaceholder("输入翻译（留空则只显示原文）").nth(1).fill("回复也可以单独翻译。");
+    await page.getByLabel("选中第 2 条推文（@fan）").check();
+    await page.getByPlaceholder("输入译文（留空则只显示原文）").nth(1).fill("回复也可以单独翻译。");
     await assert.doesNotReject(() => page.locator("#capture .translation-logo").first().waitFor());
     assert.match(await page.locator("#capture").innerText(), /直播还是开始了/);
     assert.match(await page.locator("#capture").innerText(), /回复也可以单独翻译/);
 
+    // Layout sizes, as in the export: the preview itself may be scaled to fit its pane.
     const logoDimensions = await page.locator("#capture .translation-logo").first().evaluate((image) => ({
-      width: image.getBoundingClientRect().width,
-      height: image.getBoundingClientRect().height,
+      width: image.offsetWidth,
+      height: image.offsetHeight,
       naturalWidth: image.naturalWidth,
       naturalHeight: image.naturalHeight
     }));
@@ -89,7 +90,7 @@ test("browser editor and bot renderer share the working export surface", { timeo
     await page.locator(".template-details summary").click();
     await page.locator("#template-input").fill("<div style=\"font-size:29px\">持久模板 {T}</div>");
     await page.locator("#template-name").fill("我的长期模板");
-    await page.getByRole("button", { name: "保存到我的模板" }).click();
+    await page.getByRole("button", { name: "保存到我的落款" }).click();
     await page.locator("#logo-select option", { hasText: "我的长期模板" }).waitFor({ state: "attached" });
     await page.reload({ waitUntil: "networkidle" });
     await page.locator("#logo-select option").first().waitFor({ state: "attached" });
@@ -101,12 +102,12 @@ test("browser editor and bot renderer share the working export surface", { timeo
 
     // Reloading returns to the same posts with the translations and the
     // extra selection made before, without the user querying again.
-    const restoredTranslation = page.getByPlaceholder("输入翻译（留空则只显示原文）").first();
+    const restoredTranslation = page.getByPlaceholder("输入译文（留空则只显示原文）").first();
     await restoredTranslation.waitFor();
     assert.equal(await page.locator("#tweet-url").inputValue(), "https://x.com/minatoaqua/status/1383771374183878658");
     assert.equal(await restoredTranslation.inputValue(), "虽然麻烦不断，直播还是开始了！");
-    assert.equal(await page.getByPlaceholder("输入翻译（留空则只显示原文）").nth(1).inputValue(), "回复也可以单独翻译。");
-    assert.equal(await page.getByLabel("包含 @fan 的第 2 条推文").isChecked(), true);
+    assert.equal(await page.getByPlaceholder("输入译文（留空则只显示原文）").nth(1).inputValue(), "回复也可以单独翻译。");
+    assert.equal(await page.getByLabel("选中第 2 条推文（@fan）").isChecked(), true);
     assert.match(await page.locator("#status").textContent(), /已恢复 2 条/);
     await page.locator("#logo-select").selectOption("builtin:matsuri");
     const templatedTranslation = page.locator("#capture .template-translation-text").first();
@@ -115,7 +116,7 @@ test("browser editor and bot renderer share the working export surface", { timeo
     await page.locator("#font-size-select").selectOption("23");
     assert.equal(await templatedTranslation.evaluate((node) => getComputedStyle(node).fontSize), "23px");
     const builtinLogoDimensions = await page.locator("#capture .translation-block img").first().evaluate((image) => ({
-      width: image.getBoundingClientRect().width,
+      width: image.offsetWidth,
       naturalWidth: image.naturalWidth
     }));
     assert.equal(builtinLogoDimensions.width, builtinLogoDimensions.naturalWidth);

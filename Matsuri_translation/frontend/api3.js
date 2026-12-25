@@ -17,13 +17,16 @@
     fontSize: 26,
     timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     showCounts: true,
+    zoom: "width",
     template: "",
     botMode: false,
     focalIndex: 0,
     activeAsset: "builtin:matsuri",
     catalog: [],
     userAssets: [],
-    draftTemplate: ""
+    libraryOrder: null,
+    draftTemplate: "",
+    editing: -1
   };
 
   const LOGOS = {
@@ -35,8 +38,11 @@
   const DEFAULT_FAVORITES = ["builtin:matsuri", "builtin:suisei", "builtin:shion", "builtin:fubuki"];
   const PREFERENCES_KEY = "tweetToaster.preferences.v1";
   const TRANSLATIONS_KEY = "tweetToaster.translations.v1";
+  const PICKS_KEY = "tweetToaster.picks.v1";
   const DATABASE_NAME = "tweetToasterAssets";
   const DRAFT_ID = "advanced-template-draft";
+  const ZOOMS = ["width", "page", "100", "75", "50"];
+  const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
   // The export request carries the logo as a base64 data URL of at most 32 MB.
   const MAX_LOGO_BYTES = 23 * 1024 * 1024;
   const MAX_SAVED_TRANSLATIONS = 300;
@@ -47,13 +53,19 @@
   let assetRequest = 0;
   let translationTimer;
   let lastExport = null;
-  const mobileLayout = window.matchMedia("(max-width: 1099px)");
+  // The very condition of section 13 in index.css. Panes side by side need the
+  // width of a laptop, or of half a large screen if a mouse is there; stacked
+  // style controls also need some height.
+  const mobileLayout = window.matchMedia("(max-width: 899.98px), (max-width: 1199.98px) and (max-height: 599.98px), (max-width: 1099.98px) and (pointer: coarse), (max-width: 1099.98px) and (pointer: none)");
   const touchDevice = window.matchMedia("(pointer: coarse)");
   const viewScroll = { edit: 0, preview: 0 };
   let emptyPreview;
   let previewFrame;
+  let followEditing = true;
   let queryController;
   let exporting = false;
+  let revision = 0; // Counts changes to the picture, to tell whether an export is still current.
+  let exportedRevision = 0;
   let statusState = { message: "", type: "info" };
   let exportStatusState = { message: "", type: "info" };
 
@@ -65,12 +77,64 @@
       if (!scroll.clientWidth) return;
       const style = getComputedStyle(scroll);
       const available = scroll.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-      const scale = Math.min(1, Math.max(0, available / 640));
       const capture = $("#capture");
+      const fitted = Math.min(1, Math.max(0, available / 640));
+      let scale = fitted;
+      if (!mobileLayout.matches && state.data) {
+        const height = scroll.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+        if (state.zoom === "page") scale = Math.min(fitted, Math.max(.03, height / capture.offsetHeight));
+        else if (state.zoom !== "width") scale = Number(state.zoom) / 100;
+      }
+      updatePreviewSize(capture.offsetHeight);
       capture.style.transform = `scale(${scale})`;
       $("#capture-frame").style.width = `${640 * scale}px`;
       $("#capture-frame").style.height = `${capture.offsetHeight * scale}px`;
     });
+  }
+
+  // The export has the same layout at twice the pixels. The server's fonts can
+  // break a line differently, so the height is announced as approximate; the
+  // exact size is shown once the picture exists.
+  function updatePreviewSize(height) {
+    $("#preview-size").textContent = state.data && state.included.some(Boolean)
+      ? t("preview.size", { height: Math.round(height / 5) * 10 })
+      : "1280px PNG";
+  }
+
+  function previewCard(index) {
+    const id = state.data?.tweets[index]?.id;
+    return id && [...$("#capture").querySelectorAll(".tweet-stack > .tweet-card")].find((node) => node.dataset.tweetId === id);
+  }
+
+  // On a desktop both panes are visible, so the picture follows the post being
+  // translated: its translation, and as much of the post above it as fits.
+  function revealInPreview(index) {
+    if (mobileLayout.matches || !followEditing) return;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const card = previewCard(index);
+      if (!card) return;
+      const scroll = $(".preview-scroll");
+      const view = scroll.getBoundingClientRect();
+      const block = card.nextElementSibling?.classList.contains("translation-block") ? card.nextElementSibling : card;
+      // The signature arrives after the text around it and makes room for itself.
+      const pending = [...block.querySelectorAll("img")].find((image) => !image.complete);
+      pending?.addEventListener("load", () => revealInPreview(index), { once: true });
+      const top = card.getBoundingClientRect().top - view.top;
+      const bottom = block.getBoundingClientRect().bottom - view.top;
+      const margin = 24;
+      if (top >= 0 && bottom <= view.height) return;
+      const target = bottom - top + margin * 2 <= view.height ? top - margin : bottom - view.height + margin;
+      const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      scroll.scrollTo({ top: scroll.scrollTop + target, behavior: calm ? "auto" : "smooth" });
+    }));
+  }
+
+  // A new signature or size shows on the translations: bring one into view,
+  // the one being worked on if there is one.
+  function revealTranslation() {
+    const shown = (index) => state.included[index] && state.translations[index]?.trim();
+    const index = shown(state.editing) ? state.editing : state.included.findIndex((_, position) => shown(position));
+    if (index >= 0) revealInPreview(index);
   }
 
   function setView(view) {
@@ -96,10 +160,22 @@
   function updateWorkflow() {
     const loaded = Boolean(state.data);
     document.body.classList.toggle("has-tweets", loaded);
+    document.body.classList.toggle("has-picture", loaded && state.included.some(Boolean));
+    document.body.classList.toggle("is-loading", Boolean(queryController));
     $("#preview-view-button").disabled = !loaded;
-    $("#action-bar").hidden = !loaded;
+    // The desktop frame does not rearrange itself when posts arrive.
+    $("#action-bar").hidden = !loaded && mobileLayout.matches;
     $("#download-button").disabled = exporting || Boolean(queryController) || !state.included.some(Boolean);
-    $("#reset-button").disabled = exporting;
+    $("#download-button").setAttribute("aria-busy", String(exporting));
+    $("#reset-button").disabled = exporting || !(loaded || queryController);
+    const count = loaded ? t("editor.selectedCount", { selected: state.included.filter(Boolean).length, count: state.included.length }) : "";
+    if ($("#tweet-count").textContent !== count) $("#tweet-count").textContent = count; // A live region: every write is read out.
+    const emptyTitle = !loaded && $("#capture .empty-preview h2");
+    if (emptyTitle) {
+      emptyTitle.dataset.i18n = queryController ? "query.reading" : "preview.emptyTitle";
+      emptyTitle.textContent = t(emptyTitle.dataset.i18n);
+      emptyTitle.nextElementSibling.hidden = Boolean(queryController);
+    }
     $("#query-button").disabled = exporting || Boolean(queryController);
     $("#language-switch").setAttribute("aria-disabled", String(exporting));
     $("#language-switch").querySelectorAll("button").forEach((button) => { button.disabled = exporting; });
@@ -112,16 +188,19 @@
         favorites: Array.isArray(value.favorites) ? value.favorites.filter((choice) => typeof choice === "string") : [...DEFAULT_FAVORITES],
         activeAsset: typeof value.activeAsset === "string" ? value.activeAsset : "builtin:matsuri",
         fontSize: Number(value.fontSize) || 26,
-        showCounts: value.showCounts !== false
+        showCounts: value.showCounts !== false,
+        zoom: ZOOMS.includes(value.zoom) ? value.zoom : "width",
+        plainAsset: typeof value.plainAsset === "string" ? value.plainAsset : null
       };
     } catch {
-      return { favorites: [...DEFAULT_FAVORITES], activeAsset: "builtin:matsuri", fontSize: 26, showCounts: true };
+      return { favorites: [...DEFAULT_FAVORITES], activeAsset: "builtin:matsuri", fontSize: 26, showCounts: true, zoom: "width", plainAsset: null };
     }
   }
 
   const preferences = readPreferences();
   state.fontSize = preferences.fontSize;
   state.showCounts = preferences.showCounts;
+  state.zoom = preferences.zoom;
   state.activeAsset = preferences.activeAsset;
 
   function writePreferences() {
@@ -174,7 +253,7 @@
 
   async function persistAsset(asset) {
     if (!persistentStorageAvailable) {
-      setStatus(message("assets.persistUnavailable"), "error");
+      setStyleStatus(message("assets.persistUnavailable"), "error");
       return false;
     }
     try {
@@ -190,7 +269,7 @@
       return true;
     } catch {
       // A failed individual asset must not disable later template/logo saves.
-      setStatus(message("assets.persistUnavailable"), "error");
+      setStyleStatus(message("assets.persistUnavailable"), "error");
       return false;
     }
   }
@@ -278,20 +357,34 @@
       return new Map(entries.filter((entry) => Array.isArray(entry) && typeof entry[0] === "string" &&
         typeof entry[1] === "string" && entry[2] > cutoff).map(([id, text, at]) => [id, { text, at }]));
     } catch {
-      return new Map();
+      return null; // Unreadable or blocked: what this page remembers has to do.
     }
   }
 
-  const savedTranslations = readSavedTranslations();
+  let savedTranslations = readSavedTranslations() || new Map();
+  const changedTranslations = new Map(); // By this tab, since it last wrote: the entry, or null once emptied.
+
+  // Other tabs write the same store. Start from what is there now and apply
+  // only what this tab changed; writing back a whole old copy would undo the
+  // work done elsewhere.
+  function refreshSavedTranslations() {
+    savedTranslations = readSavedTranslations() || savedTranslations;
+    for (const [id, entry] of changedTranslations) {
+      if (entry) savedTranslations.set(id, entry);
+      else savedTranslations.delete(id);
+    }
+  }
 
   function writeSavedTranslations() {
     clearTimeout(translationTimer);
     translationTimer = null;
+    refreshSavedTranslations();
     const newest = [...savedTranslations].sort((a, b) => b[1].at - a[1].at);
     // Drop the oldest half and retry when the browser's quota is exhausted.
     for (let keep = Math.min(newest.length, MAX_SAVED_TRANSLATIONS); ; keep = Math.floor(keep / 2)) {
       try {
         localStorage.setItem(TRANSLATIONS_KEY, JSON.stringify(newest.slice(0, keep).map(([id, entry]) => [id, entry.text, entry.at])));
+        changedTranslations.clear();
         return;
       } catch {
         if (keep === 0) return; // Storage is unavailable; this session still works.
@@ -301,31 +394,94 @@
 
   function rememberTranslation(id, text) {
     if (state.botMode) return;
-    if (text.trim()) savedTranslations.set(id, { text, at: Date.now() });
-    else if (!savedTranslations.delete(id)) return;
+    const entry = text.trim() ? { text, at: Date.now() } : null;
+    if (!entry && !savedTranslations.has(id)) return;
+    changedTranslations.set(id, entry);
+    if (entry) savedTranslations.set(id, entry);
+    else savedTranslations.delete(id);
     clearTimeout(translationTimer);
     translationTimer = setTimeout(writeSavedTranslations, 400);
   }
 
+  const canonicalUrl = (data) => data?.query?.canonicalUrl || data?.canonicalUrl;
+
+  // Which posts are ticked, for this tab: a reload brings back the same picture.
+  function rememberPicks() {
+    if (state.botMode || document.body.classList.contains("render-mode")) return;
+    try {
+      sessionStorage.setItem(PICKS_KEY, JSON.stringify({ url: canonicalUrl(state.data), picks: [...currentWork().picks] }));
+    } catch { /* Without storage the usual selection applies. */ }
+  }
+
+  function savedPicks(data) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(PICKS_KEY));
+      if (saved?.url !== canonicalUrl(data)) return null;
+      const picks = new Map(saved.picks);
+      return data.tweets.some((tweet) => picks.get(tweet.id)) ? picks : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // For every post on screen, what was written for it and whether it is ticked.
+  const currentWork = () => ({
+    translations: new Map(state.data.tweets.map((tweet, index) => [tweet.id, state.translations[index] || ""])),
+    picks: new Map(state.data.tweets.map((tweet, index) => [tweet.id, Boolean(state.included[index])]))
+  });
+
   function writeStatus(element, value) {
-    const { message: text, type } = value;
-    element.hidden = !text;
-    element.className = `status${type === "error" ? " error" : ""}`;
+    const { message: text, type, mirrored, action } = value;
+    element.hidden = !text || Boolean(mirrored);
+    element.className = `status${["error", "success", "progress"].includes(type) ? ` ${type}` : ""}`;
     const translated = typeof text === "string" ? text
       : text.error ? i18n.error(text.error, text.fallback) : t(text.key, text.params);
     element.textContent = text?.prefix ? t(text.prefix, { message: translated }) : translated;
+    if (text && action) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "status-action";
+      button.textContent = t("status.undo");
+      button.addEventListener("click", action, { once: true });
+      element.append(button);
+    }
   }
 
-  function setStatus(text, type = "info") {
-    statusState = { message: text, type };
+  // A message belongs next to what it is about: under the link field, among the
+  // style controls, or inside the library, which covers both while it is open.
+  function placeStatus(area) {
+    const slot = $($("#asset-library").open ? "#library-status" : area === "style" ? "#style-status" : "#query-status");
+    const status = $("#status");
+    if (status.parentElement !== slot) slot.append(status);
+  }
+
+  function setStatus(text, type = "info", area = "query", action) {
+    statusState = { message: text, type, action, area };
+    placeStatus(area);
     writeStatus($("#status"), statusState);
+  }
+
+  const setStyleStatus = (text, type, action) => setStatus(text, type, "style", action);
+
+  // The user has just dealt with what a message among the style controls was about.
+  function dismissStyleError() {
+    if (statusState.area === "style" && statusState.type === "error") setStatus("");
+  }
+
+  // News is over once the next edit is made. Errors stay until they are dealt with.
+  function dismissNotice() {
+    if (statusState.message && !statusState.mirrored && !queryController && statusState.type !== "error") setStatus("");
   }
 
   function setExportStatus(text, type = "info") {
     exportStatusState = { message: text, type };
     writeStatus($("#export-status"), exportStatusState);
-    // Keep the existing status channel for API error reporting and screen readers.
-    setStatus(text, type);
+    // #status keeps carrying the text for scripts that watch it, but the same
+    // sentence is not shown (or read out) twice, and clearing it leaves other
+    // messages alone.
+    if (!text && !statusState.mirrored) return;
+    statusState = { message: text, type, mirrored: true };
+    writeStatus($("#status"), statusState);
   }
 
   function choiceName(choice) {
@@ -345,6 +501,8 @@
     select.append(option);
   }
 
+  const isCustomHtml = (choice) => choice === "draft" || userAssetFromChoice(choice)?.kind === "template";
+
   function activeChoiceExists(choice) {
     return choice === "none" || choice === "draft" || Boolean(catalogItemFromChoice(choice) || userAssetFromChoice(choice));
   }
@@ -360,7 +518,7 @@
     }
     for (const asset of state.userAssets.filter((item) => item.pinned)) pinnedChoices.push(assetChoice(asset.id));
     if (activeChoiceExists(state.activeAsset) && !pinnedChoices.includes(state.activeAsset) && state.activeAsset !== "none") {
-      addSelectOption(select, state.activeAsset, t("assets.current", { name: choiceName(state.activeAsset) }));
+      addSelectOption(select, state.activeAsset, choiceName(state.activeAsset));
     }
     if (pinnedChoices.length) {
       const group = document.createElement("optgroup");
@@ -369,9 +527,25 @@
       select.append(group);
     }
     addSelectOption(select, "none", t("assets.none"));
-    addSelectOption(select, "manage", t("assets.manage"));
     select.value = activeChoiceExists(state.activeAsset) ? state.activeAsset : "none";
-    $("#active-asset-note").textContent = t("assets.localNote", { name: choiceName(state.activeAsset) });
+    select.title = choiceName(state.activeAsset);
+    $("#clear-template").disabled = !isCustomHtml(state.activeAsset);
+    renderSignatureArt();
+  }
+
+  // The signature in use, readable at a glance on the button that changes it.
+  function renderSignatureArt() {
+    const tile = $("#signature-art");
+    const item = catalogItemFromChoice(state.activeAsset);
+    const asset = userAssetFromChoice(state.activeAsset);
+    const source = item ? `/templates/${item.logo}` : asset ? customAssetImage(asset) : "";
+    if (!source) return tile.replaceChildren(choiceName(state.activeAsset));
+    if (tile.querySelector("img")?.getAttribute("src") === source) return;
+    const image = document.createElement("img");
+    image.src = source;
+    image.alt = "";
+    explainBlankArtwork(image);
+    tile.replaceChildren(image);
   }
 
   async function fetchTemplateFile(item) {
@@ -409,7 +583,11 @@
       state.customLogo = "";
       $("#template-input").value = userAsset.html;
       $("#template-name").value = userAsset.name;
+      updateTemplateHint();
     } else if (choice === "draft") {
+      updateTemplateHint();
+      // An unfinished draft waits in its box; the picture keeps a signature that works.
+      if (!isUsableHtml($("#template-input").value)) return leaveCustomHtml({ persist });
       state.template = $("#template-input").value;
       state.logo = "none";
       state.customLogo = "";
@@ -422,10 +600,30 @@
     state.activeAsset = choice;
     if (persist) {
       preferences.activeAsset = choice;
+      if (!isCustomHtml(choice)) preferences.plainAsset = choice;
       writePreferences();
     }
     refreshAssetSelect();
     renderPreview();
+    revealTranslation();
+  }
+
+  // Leaving custom HTML returns to the signature that was in use before it.
+  // If that one is gone, none: never some other group's.
+  function leaveCustomHtml(options) {
+    const before = preferences.plainAsset;
+    return applyAssetChoice(before && activeChoiceExists(before) && !isCustomHtml(before) ? before : "none", options);
+  }
+
+  // Without {T} the translation has nowhere to go.
+  const isUsableHtml = (html) => html.includes("{T}");
+
+  function updateTemplateHint({ reveal = false } = {}) {
+    const html = $("#template-input").value;
+    const hint = $("#template-hint");
+    const appeared = hint.hidden;
+    hint.hidden = isUsableHtml(html) || !html.trim();
+    if (reveal && appeared && !hint.hidden) hint.scrollIntoView({ block: "nearest" });
   }
 
   function replaceUserAsset(asset) {
@@ -449,64 +647,96 @@
       await persistAsset(stored);
       replaceUserAsset(updated);
     }
+    const focused = document.activeElement?.closest(".asset-card")?.dataset.choice === choice;
     refreshAssetSelect();
     renderAssetLibrary();
+    if (focused) assetCard(choice)?.querySelector(".pin-button").focus();
   }
 
   function createAssetCard({ choice, name, subtitle, image, custom = false }) {
+    const active = state.activeAsset === choice;
     const card = document.createElement("article");
-    card.className = "asset-card";
-    const preview = document.createElement("div");
+    card.className = `asset-card${custom ? " custom" : ""}${active ? " active" : ""}`;
+    card.dataset.choice = choice;
+
+    // The artwork and its name are one large button: picking a signature is
+    // the reason to be here, so it takes one click anywhere on the card.
+    const use = document.createElement("button");
+    use.className = "asset-use";
+    use.type = "button";
+    if (active) use.setAttribute("aria-current", "true");
+    use.title = t("assets.useNamed", { name });
+    const preview = document.createElement("span");
     preview.className = `asset-preview${image ? "" : " template-icon"}`;
     if (image) {
       const logo = document.createElement("img");
       logo.src = image;
       logo.alt = "";
+      logo.loading = "lazy";
+      explainBlankArtwork(logo);
       preview.append(logo);
     } else {
-      preview.textContent = "{T}\nHTML";
+      preview.textContent = "{T} HTML";
     }
-    const body = document.createElement("div");
+    const body = document.createElement("span");
     body.className = "asset-card-body";
     const title = document.createElement("strong");
     title.textContent = name;
     const detail = document.createElement("small");
     detail.textContent = subtitle;
-    const actions = document.createElement("div");
-    actions.className = "asset-card-actions";
-    const use = document.createElement("button");
-    use.className = "mini-button";
-    use.type = "button";
-    use.textContent = t(state.activeAsset === choice ? "assets.inUse" : "assets.use");
-    use.disabled = state.activeAsset === choice;
+    body.append(title, detail);
+    use.append(preview, body);
     use.addEventListener("click", async () => {
+      dismissStyleError();
       try {
         await applyAssetChoice(choice);
         $("#asset-library").close();
       } catch (error) {
-        setStatus(errorMessage(error, "template.loadFailed"), "error");
+        setStyleStatus(errorMessage(error, "template.loadFailed"), "error");
       }
     });
-    const pin = document.createElement("button");
-    pin.className = "mini-button pin-button";
-    pin.type = "button";
-    const userAsset = userAssetFromChoice(choice);
-    const pinned = userAsset ? userAsset.pinned : preferences.favorites.includes(choice);
-    pin.setAttribute("aria-pressed", String(Boolean(pinned)));
-    pin.textContent = t(pinned ? "assets.pinned" : "assets.pin");
-    pin.addEventListener("click", () => togglePinned(choice).catch((error) => setStatus(errorMessage(error), "error")));
-    actions.append(use, pin);
-    if (custom) {
-      const remove = document.createElement("button");
-      remove.className = "mini-button";
-      remove.type = "button";
-      remove.textContent = t("assets.delete");
-      remove.addEventListener("click", () => removeUserAsset(choice).catch((error) => setStatus(errorMessage(error), "error")));
-      actions.append(remove);
+    card.append(use);
+    if (active) {
+      const badge = document.createElement("span");
+      badge.className = "asset-in-use";
+      badge.textContent = t("assets.inUse");
+      card.append(badge);
     }
-    body.append(title, detail, actions);
-    card.append(preview, body);
+
+    const actions = document.createElement("div");
+    actions.className = "asset-card-actions";
+    const iconButton = (className, label, title, action) => {
+      const button = document.createElement("button");
+      button.className = `icon-button ${className}`;
+      button.type = "button";
+      button.title = title;
+      button.setAttribute("aria-label", label);
+      button.addEventListener("click", () => action().catch((error) => setStyleStatus(errorMessage(error), "error")));
+      actions.append(button);
+      return button;
+    };
+    if (custom) iconButton("remove-button", t("assets.delete"), t("assets.delete"), () => removeUserAsset(choice));
+    const userAsset = userAssetFromChoice(choice);
+    const pinned = Boolean(userAsset ? userAsset.pinned : preferences.favorites.includes(choice));
+    // The name stays, the pressed state tells; the tooltip says what a click does.
+    iconButton("pin-button", t("assets.favorite"), t(pinned ? "assets.unpin" : "assets.pin"), () => togglePinned(choice))
+      .setAttribute("aria-pressed", String(pinned));
+    card.append(actions);
     return card;
+  }
+
+  // One bundled template ships a banner without a single visible pixel. An
+  // empty frame looks like a broken image, so say what it is instead.
+  function explainBlankArtwork(image) {
+    image.addEventListener("load", () => {
+      const canvas = document.createElement("canvas");
+      [canvas.width, canvas.height] = [48, 8];
+      const context = canvas.getContext("2d");
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, 48, 8);
+      context.drawImage(image, 0, 0, 48, 8);
+      if (context.getImageData(0, 0, 48, 8).data.every((value) => value > 250)) image.replaceWith(t("assets.noArtwork"));
+    }, { once: true });
   }
 
   function customAssetImage(asset) {
@@ -519,7 +749,7 @@
     const query = $("#asset-search").value.trim().toLocaleLowerCase();
     const builtinGrid = $("#builtin-assets-grid");
     builtinGrid.replaceChildren();
-    const visible = state.catalog.filter((item) => !item.hidden &&
+    const visible = (state.libraryOrder || state.catalog).filter((item) => !item.hidden &&
       (!query || [item.id, item.name, ...(item.tags || [])].join(" ").toLocaleLowerCase().includes(query)));
     for (const item of visible) {
       builtinGrid.append(createAssetCard({
@@ -556,31 +786,52 @@
 
   async function removeUserAsset(choice) {
     const asset = userAssetFromChoice(choice);
-    if (!asset || !window.confirm(t("assets.confirmDelete", { name: asset.name }))) return;
+    if (!asset) return;
+    let deleted = true;
     if (persistentStorageAvailable) {
       try {
         await deleteStoredAsset(asset.id);
       } catch {
-        setStatus(message("assets.deleteUnavailable"), "error");
+        deleted = false;
       }
     }
     if (asset.previewUrl) URL.revokeObjectURL(asset.previewUrl);
-    state.userAssets = state.userAssets.filter((item) => item.id !== asset.id);
-    if (state.activeAsset === choice) await applyAssetChoice(preferences.favorites[0] || "none");
+    const position = state.userAssets.indexOf(asset);
+    const wasActive = state.activeAsset === choice;
+    state.userAssets = state.userAssets.filter((item) => item !== asset);
+    // Never put another group's signature in its place.
+    if (wasActive) await applyAssetChoice("none");
     refreshAssetSelect();
     renderAssetLibrary();
+    if (!deleted) return setStyleStatus(message("assets.deleteUnavailable"), "error");
+    setStyleStatus(message("assets.deleted", { name: asset.name }), "info", async () => {
+      if (userAssetFromChoice(choice)) return; // Already back: a double click.
+      const { previewUrl, ...restored } = asset;
+      state.userAssets.splice(position, 0, restored);
+      setStyleStatus("");
+      if (persistentStorageAvailable) await persistAsset(restored);
+      // A signature chosen since then stays.
+      if (wasActive && state.activeAsset === "none") await applyAssetChoice(choice);
+      refreshAssetSelect();
+      if ($("#asset-library").open) {
+        renderAssetLibrary();
+        assetCard(choice)?.querySelector(".asset-use").focus();
+      } else $("#manage-assets").focus();
+    });
+    $("#status .status-action").focus();
   }
+
+  const assetCard = (choice) => [...document.querySelectorAll(".asset-card")].find((card) => card.dataset.choice === choice);
 
   async function saveAdvancedTemplate() {
     const html = $("#template-input").value;
-    if (!html.trim()) {
-      setStatus(message("template.empty"), "error");
-      return;
-    }
-    if (!html.includes("{T}")) {
-      setStatus(message("template.missingToken"), "error");
-      return;
-    }
+    // On a phone the save button can be a screen below where messages appear.
+    const answer = (...status) => {
+      setStyleStatus(...status);
+      if (mobileLayout.matches) $("#status").scrollIntoView({ block: "nearest" });
+    };
+    if (!html.trim()) return answer(message("template.empty"), "error");
+    if (!isUsableHtml(html)) return answer(message("template.missingToken"), "error");
     const current = userAssetFromChoice(state.activeAsset);
     const name = $("#template-name").value.trim() || current?.name || t("template.defaultName", { count: state.userAssets.filter((item) => item.kind === "template").length + 1 });
     const asset = {
@@ -594,7 +845,7 @@
     const persisted = await persistAsset(asset);
     replaceUserAsset(asset);
     await applyAssetChoice(assetChoice(asset.id));
-    if (persisted) setStatus(message("template.saved", { name }));
+    if (persisted) answer(message("template.saved", { name }), "success");
   }
 
   async function storeUploadedLogo(file) {
@@ -618,7 +869,7 @@
     replaceUserAsset(asset);
     await applyAssetChoice(assetChoice(asset.id));
     renderAssetLibrary();
-    if (persisted) setStatus(message("assets.logoSaved", { name }));
+    if (persisted) setStyleStatus(message("assets.logoSaved", { name }), "success");
   }
 
   function persistDraftTemplate(html) {
@@ -643,7 +894,7 @@
       stored = await getStoredAssets();
     } catch {
       persistentStorageAvailable = false;
-      setStatus(message("assets.storageUnavailable"), "error");
+      setStyleStatus(message("assets.storageUnavailable"), "error");
     }
     const draft = stored.find((item) => item.id === DRAFT_ID);
     state.userAssets = stored.filter((item) => item.kind === "logo" || item.kind === "template").map((item) => {
@@ -888,19 +1139,19 @@
   // (and re-requesting its images) on each keystroke makes long threads lag
   // and their pictures flicker.
   function updateTranslationPreview(index) {
-    const tweet = state.data?.tweets[index];
-    const card = tweet && [...$("#capture").querySelectorAll(".tweet-stack > .tweet-card")]
-      .find((node) => node.dataset.tweetId === tweet.id);
+    const card = previewCard(index);
     if (!card) return renderPreview();
     if (card.nextElementSibling?.classList.contains("translation-block")) card.nextElementSibling.remove();
     const translation = state.translations[index]?.trim();
     if (translation) card.after(translationNode(translation, index));
     fitPreview();
+    revealInPreview(index);
   }
 
   function renderPreview() {
     if (!state.data) return;
     clearExportResult();
+    rememberPicks();
     const capture = $("#capture");
     capture.replaceChildren();
     const stack = document.createElement("div");
@@ -914,10 +1165,14 @@
     capture.append(stack);
     $("#preview-hint").textContent = t("preview.postCount", { count: state.included.filter(Boolean).length });
     if (!state.included.some(Boolean)) {
-      const message = document.createElement("div");
-      message.className = "empty-preview";
-      message.textContent = t("preview.noSelection");
-      capture.append(message);
+      const empty = document.createElement("div");
+      empty.className = "empty-preview";
+      const title = document.createElement("h2");
+      title.textContent = t("preview.noSelection");
+      const help = document.createElement("p");
+      help.textContent = t("preview.noSelectionHelp");
+      empty.append(title, help);
+      capture.append(empty);
     }
     updateWorkflow();
     fitPreview();
@@ -925,8 +1180,19 @@
 
   function buildEditor() {
     const list = $("#translation-list");
+    // The list may be rebuilt under someone who is typing in it.
+    const typing = document.activeElement?.closest("#translation-list textarea");
+    const caret = typing && { id: typing.dataset.tweetId, from: typing.selectionStart, to: typing.selectionEnd };
     list.replaceChildren();
+    const firstReply = state.data.tweets.findIndex((tweet) => tweet.relation === "reply");
     state.data.tweets.forEach((tweet, index) => {
+      if (index === firstReply && index > 0) {
+        const group = document.createElement("h3");
+        group.className = "list-group";
+        group.dataset.count = state.data.tweets.length - index;
+        group.textContent = t("editor.replies", { count: group.dataset.count });
+        list.append(group);
+      }
       const item = document.createElement("div");
       item.className = `translation-item${state.included[index] ? "" : " disabled"}`;
       const header = document.createElement("div");
@@ -939,42 +1205,119 @@
       originalWrap.className = "original-wrap";
       const originalMeta = document.createElement("div");
       originalMeta.className = "original-meta";
-      originalMeta.textContent = `${tweet.author.name} · @${tweet.author.screenName}`;
+      // Show what tells the posts apart: the author in a conversation, the
+      // time among the posts of one account.
+      if (state.data.mode === "timeline") {
+        const time = document.createElement("time");
+        if (tweet.createdAt) time.dateTime = tweet.createdAt;
+        time.textContent = shortTime(tweet.createdAt);
+        originalMeta.append(time);
+      } else {
+        const name = document.createElement("strong");
+        name.textContent = tweet.author.name;
+        const handle = document.createElement("span");
+        handle.className = "original-handle";
+        handle.textContent = `@${tweet.author.screenName}`;
+        originalMeta.append(name, handle);
+      }
+      if (relationLabel(tweet, index)) {
+        const label = document.createElement("span");
+        label.className = "relation-label";
+        label.textContent = relationLabel(tweet, index);
+        originalMeta.append(label);
+      }
       const original = document.createElement("div");
       original.className = "original";
+      applyLanguage(original, tweet.lang);
       original.textContent = tweet.text;
-      originalWrap.append(originalMeta, original);
-      const label = document.createElement("span");
-      label.className = `relation-label ${tweet.relation || "context"}`;
-      label.textContent = relationLabel(tweet, index);
-      header.append(include, originalWrap, label);
+      // Leaving a post out keeps its translation, and says so.
+      const kept = document.createElement("div");
+      kept.className = "kept-translation";
+      kept.textContent = keptTranslation(index);
+      originalWrap.append(originalMeta, original, kept);
+      header.append(include, originalWrap);
       const textarea = document.createElement("textarea");
       textarea.placeholder = t("editor.translationPlaceholder");
       textarea.value = state.translations[index] || "";
       textarea.dataset.index = index;
+      textarea.dataset.tweetId = tweet.id;
       textarea.setAttribute("aria-label", t("editor.translate", { handle: tweet.author.screenName, index: index + 1 }));
       textarea.disabled = !state.included[index];
       include.addEventListener("change", () => {
         state.included[index] = include.checked;
         item.classList.toggle("disabled", !include.checked);
         textarea.disabled = !include.checked;
+        kept.textContent = keptTranslation(index);
+        dismissNotice();
         renderPreview();
+        if (include.checked) revealInPreview(index);
+      });
+      // Anywhere on a post that is left out brings it in. Once it is in, its
+      // text can be selected and copied without toggling anything.
+      item.addEventListener("click", (event) => {
+        if (state.included[index] || event.target === include || !getSelection().isCollapsed) return;
+        include.click();
+        if (!mobileLayout.matches) textarea.focus({ preventScroll: true });
+      });
+      textarea.addEventListener("focus", () => {
+        state.editing = index;
+        revealInPreview(index);
       });
       textarea.addEventListener("input", () => {
         state.translations[index] = textarea.value;
         rememberTranslation(tweet.id, textarea.value);
+        dismissNotice();
         clearExportResult();
         updateTranslationPreview(index);
       });
       item.append(header, textarea);
       list.append(item);
     });
+    const field = caret && [...list.querySelectorAll("textarea")].find((node) => node.dataset.tweetId === caret.id && !node.disabled);
+    if (field) {
+      focusQuietly(field);
+      field.setSelectionRange(caret.from, caret.to);
+    }
+  }
+
+  // Focus set by the page, not by the user: the picture stays where it is.
+  function focusQuietly(field) {
+    followEditing = false;
+    field.focus({ preventScroll: true });
+    followEditing = true;
+    state.editing = Number(field.dataset.index);
+  }
+
+  function keptTranslation(index) {
+    const text = state.translations[index]?.trim();
+    return text ? t("editor.kept", { text }) : "";
+  }
+
+  // From the picture back to the field that produced it.
+  function editFromPreview(event) {
+    if (mobileLayout.matches || !state.data || !getSelection().isCollapsed) return;
+    const node = event.target.closest(".tweet-card, .translation-block");
+    const card = node?.classList.contains("translation-block") ? node.previousElementSibling : node;
+    const index = card ? state.data.tweets.findIndex((tweet) => tweet.id === card.dataset.tweetId) : -1;
+    const field = index >= 0 && $(`#translation-list textarea[data-index="${index}"]`);
+    if (!field) return;
+    field.closest(".translation-item").scrollIntoView({ block: "nearest" });
+    focusQuietly(field);
+  }
+
+  // Enough to tell posts of one account apart: the time this year, else the date.
+  function shortTime(value) {
+    const date = value ? new Date(value) : null;
+    if (!date || Number.isNaN(date.valueOf())) return "";
+    const thisYear = date.getFullYear() === new Date().getFullYear();
+    return new Intl.DateTimeFormat(i18n.getLocale(), { timeZone: state.timeZone, month: "numeric", day: "numeric",
+      ...(thisYear ? { hour: "2-digit", minute: "2-digit", hour12: false } : { year: "numeric" }) }).format(date);
   }
 
   function relationLabel(tweet, index) {
     if (state.data.mode === "timeline" && index === 0) return t("editor.latest");
-    const relation = ["target", "reply", "timeline", "context"].includes(tweet.relation) ? tweet.relation : "context";
-    return t(`editor.${relation}`);
+    if (["reply", "timeline"].includes(tweet.relation)) return "";
+    return t(tweet.relation === "target" ? "editor.target" : "editor.context");
   }
 
   function localizeEditor() {
@@ -987,16 +1330,21 @@
       const textarea = item.querySelector("textarea");
       textarea.setAttribute("aria-label", t("editor.translate", params));
       textarea.placeholder = t("editor.translationPlaceholder");
-      item.querySelector(".relation-label").textContent = relationLabel(tweet, index);
+      const label = item.querySelector(".relation-label");
+      if (label) label.textContent = relationLabel(tweet, index);
+      const time = item.querySelector("time");
+      if (time) time.textContent = shortTime(tweet.createdAt);
+      item.querySelector(".kept-translation").textContent = keptTranslation(index);
     });
-    const replies = state.data.tweets.filter((tweet) => tweet.relation === "reply").length;
-    $("#tweet-count").textContent = t(replies ? "editor.countWithReplies" : "editor.count", { count: state.data.tweets.length, replies });
+    const group = $("#translation-list .list-group");
+    if (group) group.textContent = t("editor.replies", { count: group.dataset.count });
     $("#recommended-selection").textContent = t(state.data.mode === "timeline" ? "editor.firstThree" : "editor.targetOnly");
   }
 
   function localizeInterface() {
     $("#query-button").textContent = t(queryController ? "query.loading" : "query.button");
     $("#download-button").textContent = t(exporting ? "export.generating" : "export.download");
+    $("#download-button").title = `${t("export.download")} (${isMac ? "⌘S" : "Ctrl+S"})`;
     $("#show-preview-button").textContent = t(document.body.dataset.view === "preview" ? "nav.back" : "nav.preview");
     localizeExportResult();
     localizeEditor();
@@ -1033,19 +1381,24 @@
     state.botMode = false;
     state.focalIndex = data.focalIndex;
     const recommended = recommendedSelection(data);
-    state.translations = data.tweets.map((tweet) => keep
-      ? keep.translations.get(tweet.id) || ""
-      : savedTranslations.get(tweet.id)?.text || "");
-    // A post the user already translated is one they meant to include.
-    state.included = data.tweets.map((tweet, index) => keep
-      ? keep.included.has(tweet.id)
-      : recommended[index] || Boolean(state.translations[index]));
+    refreshSavedTranslations();
+    state.translations = data.tweets.map((tweet) =>
+      keep?.translations.get(tweet.id) ?? savedTranslations.get(tweet.id)?.text ?? "");
+    // Earlier picks stand. A post that was not there when they were made (or
+    // any post, the first time) is included if it is recommended or if the
+    // user has already translated it.
+    const picks = keep?.picks || savedPicks(data);
+    state.included = data.tweets.map((tweet, index) => picks?.get(tweet.id) ??
+      ((!picks && recommended[index]) || Boolean(state.translations[index])));
     buildEditor();
     renderPreview();
     localizeEditor();
     $("#translation-panel").hidden = false;
     $("#style-panel").hidden = false;
     if (keep) return 0;
+    state.editing = -1;
+    $("#translation-list").scrollTop = 0;
+    $(".preview-scroll").scrollTop = 0;
     viewScroll.preview = 0;
     setView("edit");
     return state.translations.filter(Boolean).length;
@@ -1064,6 +1417,25 @@
     }
   }
 
+  // A result may arrive long after it was asked for. It moves the cursor only
+  // if the user is still waiting for it, not if they went on to something else
+  // or have begun to type another link.
+  function stillWaiting(asked) {
+    if (mobileLayout.matches || touchDevice.matches || $("#asset-library").open || $("#tweet-url").value !== asked) return false;
+    const focused = document.activeElement;
+    return !focused || focused === document.body || $("#tweet-form").contains(focused);
+  }
+
+  // Ready to type: the first ticked post that still has no translation.
+  function focusFirstField() {
+    const open = state.included.findIndex((included, index) => included && !state.translations[index]?.trim());
+    const index = open >= 0 ? open : state.included.indexOf(true);
+    const field = index >= 0 && $(`#translation-list textarea[data-index="${index}"]`);
+    if (!field) return;
+    field.closest(".translation-item").scrollIntoView({ block: "nearest" });
+    focusQuietly(field);
+  }
+
   async function queryTweet(url) {
     if (exporting) return;
     setExportStatus("");
@@ -1075,8 +1447,8 @@
     button.disabled = true;
     button.textContent = t("query.loading");
     $("#tweet-form").setAttribute("aria-busy", "true");
-    $("#tweet-url").blur();
-    setStatus(message("query.reading"));
+    if (mobileLayout.matches || touchDevice.matches) $("#tweet-url").blur(); // Puts the on-screen keyboard away.
+    setStatus(message("query.reading"), "progress");
     try {
       const payload = await requestJson("/api/tweet", {
         method: "POST",
@@ -1085,12 +1457,20 @@
         signal: controller.signal
       });
       if (controller.signal.aborted) return;
-      const restored = loadData(payload);
-      rememberQuery(payload.query?.canonicalUrl || payload.canonicalUrl);
+      // Reading the same posts again refreshes them; it does not start over.
+      const again = state.data && canonicalUrl(state.data) === canonicalUrl(payload);
+      const waiting = stillWaiting(url);
+      const restored = loadData(payload, again ? { keep: currentWork() } : {});
+      rememberQuery(canonicalUrl(payload));
       setStatus(restored ? message("translations.restored", { count: restored }) : "");
+      if (waiting) focusFirstField();
     } catch (error) {
       if (controller.signal.aborted) return;
-      setStatus(errorMessage(error, "error.queryUnavailable"), "error");
+      setStatus(errorMessage(error, "error.queryUnavailable", state.data ? "query.failedKept" : undefined), "error");
+      if (stillWaiting(url)) {
+        $("#tweet-url").focus();
+        $("#tweet-url").select();
+      }
     } finally {
       if (queryController === controller) {
         queryController = null;
@@ -1144,7 +1524,10 @@
     throw localError("export.timeout");
   }
 
+  // Called for every change to the picture.
   function clearExportResult() {
+    revision += 1;
+    if (!exporting && exportStatusState.type === "error" && exportStatusState.message) setExportStatus("");
     if (!lastExport) return;
     lastExport = null;
     $("#export-result").hidden = true;
@@ -1153,7 +1536,18 @@
   // The download itself is still automatic. This row is the way out when the
   // browser cannot download a generated file (in-app browsers such as WeChat),
   // and the way into the photo library on phones (the system share sheet).
-  function showExportResult(blob, name, filename) {
+  async function pngSize(blob) {
+    try {
+      const header = new DataView(await blob.slice(16, 24).arrayBuffer());
+      const megabytes = blob.size / 1024 / 1024;
+      const weight = megabytes >= 1 ? `${megabytes.toFixed(1)} MB` : `${Math.max(1, Math.round(blob.size / 1024))} KB`;
+      return `${header.getUint32(0)} × ${header.getUint32(4)} px · ${weight}`;
+    } catch {
+      return ""; // The picture is fine without its caption.
+    }
+  }
+
+  function showExportResult(blob, name, filename, details) {
     let file = null;
     let shareable = false;
     try {
@@ -1162,9 +1556,11 @@
     } catch {
       // No File constructor or no Web Share: the link below still works.
     }
-    lastExport = { file };
+    // Anything typed while the server was drawing is not in this picture.
+    lastExport = { file, stale: revision !== exportedRevision };
     $("#open-image").href = `/cache/${encodeURIComponent(filename)}.png`;
     $("#share-image").hidden = !shareable;
+    $("#export-details").textContent = details;
     localizeExportResult();
     $("#export-result").hidden = false;
   }
@@ -1172,6 +1568,7 @@
   // On a phone the share sheet is how a picture reaches the photo library.
   function localizeExportResult() {
     $("#share-image").textContent = t(touchDevice.matches ? "export.shareMobile" : "export.share");
+    $("#export-done").textContent = t(lastExport?.stale ? "export.doneStale" : "export.done");
   }
 
   async function shareExport() {
@@ -1179,11 +1576,12 @@
     try {
       await navigator.share({ files: [lastExport.file] });
     } catch (error) {
-      if (error?.name !== "AbortError") setExportStatus(message("export.shareFailed"), "error");
+      if (error?.name !== "AbortError") setExportStatus(message(touchDevice.matches ? "export.shareFailed" : "export.shareFailedMouse"), "error");
     }
   }
 
   async function requestRender() {
+    exportedRevision = revision;
     const selection = state.data.tweets.flatMap((tweet, index) => state.included[index]
       ? [{ id: tweet.id, translation: state.translations[index] || "" }]
       : []);
@@ -1191,7 +1589,7 @@
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        tweet: state.data.query?.canonicalUrl || state.data.canonicalUrl,
+        tweet: canonicalUrl(state.data),
         snapshotId: state.data.snapshotId,
         selection,
         template: state.template,
@@ -1221,15 +1619,10 @@
     const payload = await requestJson("/api/tweet", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ url: previous.query?.canonicalUrl || previous.canonicalUrl })
+      body: JSON.stringify({ url: canonicalUrl(previous) })
     });
     const next = new Map((payload.tweets || []).map((tweet) => [tweet.id, tweet]));
-    loadData(payload, {
-      keep: {
-        translations: new Map(previous.tweets.map((tweet, index) => [tweet.id, state.translations[index] || ""])),
-        included: new Set(selected.map((tweet) => tweet.id))
-      }
-    });
+    loadData(payload, { keep: currentWork() });
     const missing = selected.filter((tweet) => !next.has(tweet.id)).length;
     if (missing) return { outcome: "missing", count: missing };
     const changed = selected.some((tweet) => contentFingerprint(next.get(tweet.id)) !== contentFingerprint(tweet));
@@ -1239,8 +1632,9 @@
   async function downloadPng() {
     if (exporting || queryController || !state.data) return;
     const button = $("#download-button");
+    const pressed = document.activeElement === button;
     if (!state.included.some(Boolean)) {
-      setStatus(message("export.selectFirst"), "error");
+      setExportStatus(message("export.selectFirst"), "error");
       return;
     }
     button.disabled = true;
@@ -1249,13 +1643,13 @@
     updateWorkflow();
     button.textContent = t("export.generating");
     try {
-      setExportStatus(message("export.progress"));
+      setExportStatus(message("export.progress"), "progress");
       let filename;
       try {
         filename = await requestRender();
       } catch (error) {
         if (error.code !== "SNAPSHOT_EXPIRED") throw error;
-        setExportStatus(message("export.refreshing"));
+        setExportStatus(message("export.refreshing"), "progress");
         let refreshed;
         try {
           refreshed = await refreshExpiredQuery();
@@ -1271,7 +1665,7 @@
             { count: refreshed.count }), "error");
           return;
         }
-        setExportStatus(message("export.progress"));
+        setExportStatus(message("export.progress"), "progress");
         filename = await requestRender();
       }
       const exportData = state.data;
@@ -1287,13 +1681,15 @@
       const name = `TweetToaster-${source}-${exportData.id}.png`;
       window.saveAs(blob, name);
       setExportStatus("");
-      showExportResult(blob, name, filename);
+      showExportResult(blob, name, filename, await pngSize(blob));
     } catch (error) {
       setExportStatus(errorMessage(error, "export.renderFailed", "export.failure"), "error");
     } finally {
       exporting = false;
       updateWorkflow();
       button.textContent = t("export.download");
+      // Disabling the button while it worked dropped the keyboard focus.
+      if (pressed && document.activeElement === document.body) button.focus({ preventScroll: true });
     }
   }
 
@@ -1352,6 +1748,7 @@
 
   function reset() {
     if (exporting) return;
+    const before = state.data && { data: state.data, work: currentWork() };
     queryController?.abort();
     queryController = null;
     $("#query-button").disabled = false;
@@ -1375,6 +1772,16 @@
     window.scrollTo(0, 0);
     $("#tweet-url").focus({ preventScroll: true });
     setExportStatus("");
+    setStatus("");
+    try { sessionStorage.removeItem(PICKS_KEY); } catch { /* Nothing was stored. */ }
+    if (before) setStatus(message("export.cleared"), "info", "query", () => {
+      queryController?.abort();
+      loadData(before.data, { keep: before.work });
+      $("#tweet-url").value = canonicalUrl(before.data);
+      rememberQuery(canonicalUrl(before.data));
+      setStatus("");
+      if (!mobileLayout.matches && !touchDevice.matches) focusFirstField();
+    });
   }
 
   async function loadTemplateParam(value) {
@@ -1407,13 +1814,30 @@
       state.customLogo = "";
       // Shown for this visit. It becomes the saved draft only if the user edits it.
       $("#template-input").value = template;
+      updateTemplateHint();
       refreshAssetSelect();
       renderPreview();
       return true;
     } catch (error) {
-      setStatus(errorMessage(error, "template.loadFailed"), "error");
+      setStyleStatus(errorMessage(error, "template.loadFailed"), "error");
       return false;
     }
+  }
+
+  function openLibrary() {
+    $("#asset-search").value = "";
+    // What is in use comes first, then the favorites. The order is settled as
+    // the library opens: starring a card must not move it under the pointer.
+    const rank = (item) => {
+      const choice = catalogChoice(item.id);
+      return choice === state.activeAsset ? 0 : preferences.favorites.includes(choice) ? 1 : 2;
+    };
+    state.libraryOrder = [...state.catalog].sort((a, b) => rank(a) - rank(b));
+    renderAssetLibrary();
+    $("#asset-library").showModal();
+    for (const scroller of [".library-shell", ".library-body"]) $(scroller).scrollTop = 0;
+    // Type to search at once, except where that would raise a keyboard over the list.
+    if (!touchDevice.matches) $("#asset-search").focus();
   }
 
   function bind() {
@@ -1434,17 +1858,29 @@
       event.preventDefault();
       queryTweet($("#tweet-url").value);
     });
-    $("#logo-select").addEventListener("change", async (event) => {
-      if (event.target.value === "manage") {
-        refreshAssetSelect();
-        renderAssetLibrary();
-        $("#asset-library").showModal();
-        return;
+    $("#tweet-url").addEventListener("keydown", (event) => {
+      if (!queryController || event.isComposing) return;
+      // The button is disabled while loading; a corrected link must not wait.
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (!event.repeat) queryTweet(event.target.value);
       }
+    });
+    // Coming back to the field means the next link: select the old one, so
+    // that pasting replaces it instead of splicing the two together.
+    let entering = false;
+    $("#tweet-url").addEventListener("pointerdown", (event) => { entering = document.activeElement !== event.target; });
+    $("#tweet-url").addEventListener("click", (event) => {
+      if (entering && !touchDevice.matches && event.target.selectionStart === event.target.selectionEnd) event.target.select();
+      entering = false;
+    });
+    $("#logo-select").addEventListener("change", async (event) => {
+      dismissStyleError();
       try {
         await applyAssetChoice(event.target.value);
       } catch (error) {
-        setStatus(errorMessage(error, "template.loadFailed"), "error");
+        refreshAssetSelect(); // Back to the one still in use.
+        setStyleStatus(errorMessage(error, "template.loadFailed"), "error");
       }
     });
     $("#custom-logo").addEventListener("change", async (event) => {
@@ -1453,7 +1889,7 @@
       try {
         await storeUploadedLogo(file);
       } catch (error) {
-        setStatus(errorMessage(error, "assets.logoSaveFailed"), "error");
+        setStyleStatus(errorMessage(error, "assets.logoSaveFailed"), "error");
       } finally {
         event.target.value = "";
       }
@@ -1463,6 +1899,7 @@
       preferences.fontSize = state.fontSize;
       writePreferences();
       renderPreview();
+      revealTranslation();
     });
     $("#show-counts").addEventListener("change", (event) => {
       state.showCounts = event.target.checked;
@@ -1471,27 +1908,48 @@
       renderPreview();
     });
     $("#template-input").addEventListener("input", (event) => {
-      state.template = event.target.value;
-      state.draftTemplate = event.target.value;
+      const html = event.target.value;
+      state.draftTemplate = html;
+      persistDraftTemplate(html);
+      // Without {T} the translation has nowhere to go. Half-typed HTML must
+      // not wipe it from the picture, so the last working signature stays.
+      updateTemplateHint({ reveal: true });
+      if (!html.trim() && isCustomHtml(state.activeAsset)) {
+        leaveCustomHtml().catch((error) => setStyleStatus(errorMessage(error), "error"));
+        return;
+      }
+      if (!isUsableHtml(html)) return;
+      dismissStyleError();
+      assetRequest += 1; // A signature still loading must not replace this one.
+      state.template = html;
       state.logo = "none";
+      state.customLogo = "";
       if (state.activeAsset !== "draft") {
         state.activeAsset = "draft";
         preferences.activeAsset = "draft";
         writePreferences();
         refreshAssetSelect();
       }
-      persistDraftTemplate(event.target.value);
       renderPreview();
     });
-    $("#save-template").addEventListener("click", () => saveAdvancedTemplate().catch((error) => setStatus(errorMessage(error), "error")));
+    $("#save-template").addEventListener("click", () => saveAdvancedTemplate().catch((error) => setStyleStatus(errorMessage(error), "error")));
     $("#clear-template").addEventListener("click", () => {
-      applyAssetChoice(preferences.favorites.find((choice) => catalogItemFromChoice(choice)) || "none")
-        .catch((error) => setStatus(errorMessage(error), "error"));
+      leaveCustomHtml().catch((error) => setStyleStatus(errorMessage(error), "error"));
     });
-    $("#manage-assets").addEventListener("click", () => {
-      $("#asset-search").value = "";
-      renderAssetLibrary();
-      $("#asset-library").showModal();
+    $("#manage-assets").addEventListener("click", openLibrary);
+    // A click beside the library closes it; a text selection that merely ends there does not.
+    let pressedOutside = false;
+    $("#asset-library").addEventListener("pointerdown", (event) => { pressedOutside = event.target === event.currentTarget; });
+    $("#asset-library").addEventListener("click", (event) => {
+      if (pressedOutside && event.target === event.currentTarget) event.currentTarget.close();
+    });
+    // A message shown in the library stays readable after it closes.
+    $("#asset-library").addEventListener("close", () => { if ($("#library-status #status")) placeStatus("style"); });
+    $("#preview-zoom").value = state.zoom;
+    $("#preview-zoom").addEventListener("change", (event) => {
+      state.zoom = preferences.zoom = event.target.value;
+      writePreferences();
+      fitPreview();
     });
     $("#close-library").addEventListener("click", () => $("#asset-library").close());
     $("#asset-search").addEventListener("input", renderAssetLibrary);
@@ -1500,6 +1958,20 @@
     $("#recommended-selection").addEventListener("click", () => setSelection("recommended"));
     $("#select-none").addEventListener("click", () => setSelection("none"));
     $("#download-button").addEventListener("click", downloadPng);
+    // Saving is what this shortcut means everywhere else; the browser's own
+    // "save this web page" is never what someone editing here wants.
+    $("#download-button").setAttribute("aria-keyshortcuts", isMac ? "Meta+S" : "Control+S");
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && queryController && !event.isComposing && !$("#asset-library").open) {
+        queryController.abort();
+        setStatus("");
+        return;
+      }
+      if (event.key.toLowerCase() !== "s" || event.altKey || event.shiftKey || !(isMac ? event.metaKey : event.ctrlKey)) return;
+      if (!state.data || $("#asset-library").open) return;
+      event.preventDefault();
+      if (!$("#download-button").disabled) downloadPng();
+    });
     $("#share-image").addEventListener("click", shareExport);
     $("#reset-button").addEventListener("click", reset);
     // Mobile browsers freeze or discard background tabs without warning;
@@ -1518,6 +1990,7 @@
       setView(view);
       $(`#${view}-view-button`).focus();
     });
+    $("#capture").addEventListener("click", editFromPreview);
     const resizeObserver = new ResizeObserver(fitPreview);
     resizeObserver.observe($("#capture"));
     resizeObserver.observe($(".preview-scroll"));
@@ -1525,13 +1998,14 @@
       document.documentElement.style.setProperty("--action-height", `${$("#action-bar").offsetHeight}px`);
     });
     actionObserver.observe($("#action-bar"));
-    mobileLayout.addEventListener("change", fitPreview);
+    mobileLayout.addEventListener("change", () => { updateWorkflow(); fitPreview(); });
   }
 
   window.TweetToaster = { renderForBot, loadData };
   document.addEventListener("DOMContentLoaded", async () => {
     emptyPreview = $("#capture .empty-preview").cloneNode(true);
     bind();
+    updateWorkflow();
     localizeInterface();
     const params = new URLSearchParams(location.search);
     if (params.get("render") === "1") {
@@ -1541,15 +2015,17 @@
     try {
       await initializeAssetLibrary();
     } catch (error) {
-      state.logo = "official";
+      state.logo = "none";
       state.activeAsset = "none";
       refreshAssetSelect();
-      setStatus(errorMessage(error, "assets.libraryUnavailable"), "error");
+      setStyleStatus(errorMessage(error, "assets.libraryUnavailable"), "error");
     }
     if (params.get("template")) await loadTemplateParam(params.get("template"));
     if (params.get("tweet")) {
       $("#tweet-url").value = params.get("tweet");
       queryTweet(params.get("tweet"));
+    } else if (!mobileLayout.matches && !touchDevice.matches && document.activeElement === document.body) {
+      $("#tweet-url").focus(); // The first task, without reaching for the mouse.
     }
   });
 })();
