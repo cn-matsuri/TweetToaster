@@ -78,7 +78,7 @@ export async function workspaceBrowserSuite(t, browserType) {
   const eventually = async (page, check, argument, explanation) => {
     for (let attempt = 0; ; attempt += 1) {
       if (await page.evaluate(check, argument)) return;
-      assert.ok(attempt < 60, explanation);
+      assert.ok(attempt < 60, explanation); // About three seconds.
       await page.waitForTimeout(50);
     }
   };
@@ -100,14 +100,18 @@ export async function workspaceBrowserSuite(t, browserType) {
           await page.setViewportSize({ width, height });
           // Two panes below laptop width need a mouse; a touch screen gets the phone layout.
           if (width < 1100 && !(await page.evaluate(() => matchMedia("(pointer: fine)").matches))) continue;
-          await page.waitForTimeout(60);
+          // The picture is scaled a frame or more after the window has changed.
+          await eventually(page, (full) => {
+            const card = document.querySelector("#capture").getBoundingClientRect();
+            const view = document.querySelector(".preview-scroll").getBoundingClientRect();
+            return card.left >= view.left && card.right <= view.right && (!full || Math.abs(card.width - 640) < 1);
+          }, width >= 1280, `the picture must fit its pane${width >= 1280 ? " at full size" : ""} at ${width}px`);
           const layout = await page.evaluate(() => {
             const rect = (selector) => { const { left, top, right, bottom } = document.querySelector(selector).getBoundingClientRect(); return { left, top, right, bottom }; };
             const root = document.documentElement;
             return {
               controls: Object.fromEntries(["#logo-select", "#font-size-select", "#manage-assets", "#download-button", "#tweet-url", "#select-all"].map((selector) => [selector, rect(selector)])),
               bars: [".query-row", ".preview-toolbar", ...(innerWidth >= 1200 ? [".style-title"] : [])].map((selector) => rect(selector).bottom),
-              card: rect("#capture"), view: rect(".preview-scroll"),
               overflow: [root.scrollWidth - root.clientWidth, root.scrollHeight - root.clientHeight]
             };
           });
@@ -116,8 +120,6 @@ export async function workspaceBrowserSuite(t, browserType) {
           }
           assert.ok(Math.max(...layout.bars) - Math.min(...layout.bars) < 1, `the first bars must end on one line at ${width}px: ${layout.bars}`);
           assert.ok(layout.overflow.every((amount) => amount <= 1), `the window itself must not scroll at ${width}px: ${layout.overflow}`);
-          assert.ok(layout.card.left >= layout.view.left && layout.card.right <= layout.view.right, `the picture must fit its pane at ${width}px`);
-          if (width >= 1280) assert.ok(Math.abs(layout.card.right - layout.card.left - 640) < 1, `the picture is shown at full size from 1280px, not ${layout.card.right - layout.card.left}px at ${width}px`);
         }
         // Exactly one layout applies at any size, and the script knows which.
         for (const [width, height] of [[880, 800], [899, 700], [900, 700], [900, 599], [1099, 600], [1100, 599], [1100, 600], [1199, 599], [1200, 400], [1200, 900]]) {
