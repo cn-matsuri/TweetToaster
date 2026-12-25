@@ -45,7 +45,9 @@ export async function workspaceBrowserSuite(t, browserType) {
         holdQuery = resolve;
         signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
       });
-      return longConversation();
+      const conversation = longConversation();
+      if (input === "photo") conversation.tweets[0].media = [{ type: "photo", url: "https://pbs.twimg.com/media/late.jpg", alt: "" }];
+      return conversation;
     } },
     jobs,
     renderBot: async (payload, options) => { rendered.push(payload); await holdRender; return renderer.render(payload, options); },
@@ -206,6 +208,36 @@ export async function workspaceBrowserSuite(t, browserType) {
           const view = document.querySelector(".preview-scroll").getBoundingClientRect();
           return card.top >= view.top && card.bottom <= view.bottom && document.querySelector("#capture").offsetWidth === 640;
         }, null, "the whole picture must fit without changing its layout");
+      } finally { await page.close(); }
+    });
+
+    await t.test("a photo that arrives late does not push the translation out of view, but scrolling away is respected", async () => {
+      const page = await open({ height: 700 });
+      try {
+        let release;
+        const arriving = new Promise((resolve) => { release = resolve; });
+        await page.route("**/api/media?*", async (route) => {
+          if (route.request().url().includes("late")) await arriving;
+          await route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="900"><rect width="600" height="900" fill="#89c"/></svg>' });
+        });
+        const imagesReady = () => page.waitForFunction(() => [...document.querySelectorAll("#capture img")].every((image) => image.complete && image.naturalWidth));
+        await load(page, "photo");
+        await page.keyboard.type("照片还没到");
+        await eventually(page, translationInView, "照片还没到", "the translation must be visible before the photo is there");
+        const height = await page.locator("#capture").evaluate((node) => node.offsetHeight);
+        release();
+        await imagesReady();
+        assert.ok(await page.locator("#capture").evaluate((node) => node.offsetHeight) > height + 200, "this case needs a photo that moves the text");
+        await eventually(page, translationInView, "照片还没到", "the picture must stay with the translation while its photos arrive");
+
+        // Someone who scrolls the picture is reading it: nothing may pull it away.
+        await page.locator(".preview-scroll").hover();
+        await page.mouse.wheel(0, -5000);
+        await eventually(page, () => document.querySelector(".preview-scroll").scrollTop === 0, null, "the wheel must reach the top");
+        await page.locator("#show-counts").uncheck(); // Draws the picture, and its images, again.
+        await imagesReady();
+        await page.waitForTimeout(400);
+        assert.equal(await page.locator(".preview-scroll").evaluate((node) => node.scrollTop), 0);
       } finally { await page.close(); }
     });
 

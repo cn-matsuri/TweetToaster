@@ -62,6 +62,7 @@
   let emptyPreview;
   let previewFrame;
   let followEditing = true;
+  let following = -1; // The post the picture stays with while its images are still arriving.
   let queryController;
   let exporting = false;
   let revision = 0; // Counts changes to the picture, to tell whether an export is still current.
@@ -71,25 +72,29 @@
 
   function fitPreview() {
     cancelAnimationFrame(previewFrame);
-    previewFrame = requestAnimationFrame(() => {
-      if (document.body.classList.contains("render-mode")) return;
-      const scroll = $(".preview-scroll");
-      if (!scroll.clientWidth) return;
-      const style = getComputedStyle(scroll);
-      const available = scroll.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-      const capture = $("#capture");
-      const fitted = Math.min(1, Math.max(0, available / 640));
-      let scale = fitted;
-      if (!mobileLayout.matches && state.data) {
-        const height = scroll.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
-        if (state.zoom === "page") scale = Math.min(fitted, Math.max(.03, height / capture.offsetHeight));
-        else if (state.zoom !== "width") scale = Number(state.zoom) / 100;
-      }
-      updatePreviewSize(capture.offsetHeight);
-      capture.style.transform = `scale(${scale})`;
-      $("#capture-frame").style.width = `${640 * scale}px`;
-      $("#capture-frame").style.height = `${capture.offsetHeight * scale}px`;
-    });
+    previewFrame = requestAnimationFrame(sizePreview);
+  }
+
+  // Scales the card into its pane and gives its frame the resulting height,
+  // which is what the pane scrolls.
+  function sizePreview() {
+    if (document.body.classList.contains("render-mode")) return;
+    const scroll = $(".preview-scroll");
+    if (!scroll.clientWidth) return;
+    const style = getComputedStyle(scroll);
+    const available = scroll.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    const capture = $("#capture");
+    const fitted = Math.min(1, Math.max(0, available / 640));
+    let scale = fitted;
+    if (!mobileLayout.matches && state.data) {
+      const height = scroll.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+      if (state.zoom === "page") scale = Math.min(fitted, Math.max(.03, height / capture.offsetHeight));
+      else if (state.zoom !== "width") scale = Number(state.zoom) / 100;
+    }
+    updatePreviewSize(capture.offsetHeight);
+    capture.style.transform = `scale(${scale})`;
+    $("#capture-frame").style.width = `${640 * scale}px`;
+    $("#capture-frame").style.height = `${capture.offsetHeight * scale}px`;
   }
 
   // The export has the same layout at twice the pixels. The server's fonts can
@@ -110,15 +115,14 @@
   // translated: its translation, and as much of the post above it as fits.
   function revealInPreview(index) {
     if (mobileLayout.matches || !followEditing) return;
+    following = index;
     requestAnimationFrame(() => requestAnimationFrame(() => {
       const card = previewCard(index);
       if (!card) return;
+      sizePreview(); // The pane cannot scroll further than the frame is high.
       const scroll = $(".preview-scroll");
       const view = scroll.getBoundingClientRect();
       const block = card.nextElementSibling?.classList.contains("translation-block") ? card.nextElementSibling : card;
-      // The signature arrives after the text around it and makes room for itself.
-      const pending = [...block.querySelectorAll("img")].find((image) => !image.complete);
-      pending?.addEventListener("load", () => revealInPreview(index), { once: true });
       const top = card.getBoundingClientRect().top - view.top;
       const bottom = block.getBoundingClientRect().bottom - view.top;
       const margin = 24;
@@ -1396,7 +1400,7 @@
     $("#translation-panel").hidden = false;
     $("#style-panel").hidden = false;
     if (keep) return 0;
-    state.editing = -1;
+    state.editing = following = -1;
     $("#translation-list").scrollTop = 0;
     $(".preview-scroll").scrollTop = 0;
     viewScroll.preview = 0;
@@ -1991,6 +1995,12 @@
       $(`#${view}-view-button`).focus();
     });
     $("#capture").addEventListener("click", editFromPreview);
+    // Photos and signatures arrive after the text and push it down. Stay with
+    // the translation meanwhile, until the user scrolls the picture.
+    $("#capture").addEventListener("load", () => { if (following >= 0) revealInPreview(following); }, true);
+    for (const type of ["wheel", "touchmove", "pointerdown", "keydown"]) {
+      $(".preview-scroll").addEventListener(type, () => { following = -1; }, { passive: true });
+    }
     const resizeObserver = new ResizeObserver(fitPreview);
     resizeObserver.observe($("#capture"));
     resizeObserver.observe($(".preview-scroll"));
